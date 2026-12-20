@@ -1,12 +1,12 @@
 #!/bin/zsh
-# User-space tools for the VM (x86_64): build/vgputest, build/vkprobe, build/vkexec, build/acceltest, build/llvmprobe, build/mtlprobe, build/mtlcompute, build/mtlrender, build/mtltess, build/mtlcube, build/mtlalign, build/mtlregroup, build/mtlpipe, build/mtllockwait, build/mtlorder, build/streamprobe.dylib, build/mtldraws, build/mtlresident, build/vtstill, build/smckeys, build/mtllat, build/blobtest, build/dragtest, build/modetest (tools/pngdiff.m runs on the Mac: build it by hand) (+ metallibs)
+# User-space tools and Metal shader libraries for the VM (x86_64).
 set -euo pipefail
 cd "${0:A:h}/.."
 mkdir -p build
 CC=(xcrun clang -arch x86_64 -mmacosx-version-min=26.0 -O2 -Wall)
 $CC -framework IOKit -framework CoreFoundation tools/vgputest.c -o build/vgputest
-$CC -I"$HOME/src/mesa/include" tools/vkprobe.c -o build/vkprobe
-$CC -I"$HOME/src/mesa/include" tools/vkexec.c -o build/vkexec
+$CC -I"${MESA_DIR:-$HOME/src/mesa}/include" tools/vkprobe.c -o build/vkprobe
+$CC -I"${MESA_DIR:-$HOME/src/mesa}/include" tools/vkexec.c -o build/vkexec
 $CC -framework IOKit -framework CoreFoundation tools/acceltest.c -o build/acceltest
 $CC tools/llvmprobe.c -o build/llvmprobe
 $CC -fobjc-arc -framework Foundation -framework Metal tools/mtlprobe.m -o build/mtlprobe
@@ -15,6 +15,8 @@ $CC -fobjc-arc -framework Foundation -framework Metal tools/mtlrender.m -o build
 $CC -fobjc-arc -framework Foundation -framework Metal tools/mtllat.m -o build/mtllat
 $CC -fobjc-arc -framework Foundation -framework Metal -framework IOKit tools/blobtest.m -o build/blobtest
 $CC -fobjc-arc -framework Cocoa tools/dragtest.m -o build/dragtest
+$CC -fobjc-arc -framework Cocoa -framework QuartzCore -framework CoreGraphics tools/teartest.m -o build/teartest
+$CC -fobjc-arc -framework Foundation -framework CoreGraphics -framework ImageIO tools/pngdiff.m -o build/pngdiff
 $CC -fobjc-arc -framework Foundation -framework CoreGraphics tools/modetest.m -o build/modetest
 $CC -fobjc-arc -framework Foundation -framework Metal -framework IOSurface tools/mtlsurface.m -o build/mtlsurface
 $CC -fobjc-arc -framework Foundation -framework Metal tools/mtlcaps.m -o build/mtlcaps

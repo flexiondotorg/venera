@@ -7,7 +7,7 @@ permissions:
   contents: read
 
 jobs:
-  graphics-kexts:
+  graphics:
     runs-on: macos-15
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
@@ -15,17 +15,18 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Build guest kernel extensions
+      - name: Build and verify the x86_64 graphics kit
+        shell: bash
         run: |
-          xcodebuild -version
-          xcrun --sdk macosx --show-sdk-version
-          tools/build.sh
-      - name: Verify x86_64 graphics extensions
-        working-directory: build
-        run: |
-          for name in VirtioGPU VirtioGPUFramebuffer VirtioGPUAccel; do
-            binary="$name.kext/Contents/MacOS/$name"
-            lipo "$binary" -verify_arch x86_64
-            codesign --verify --strict "$name.kext"
-            shasum -a 256 "$binary"
-          done
+          mkdir dist
+          bash tools/build-graphics.sh 2>&1 | tee dist/build.log
+          cd dist
+          shasum -a 256 ./*.tar.gz manifest.txt imports.txt build.log > SHA256SUMS
+          shasum -a 256 -c SHA256SUMS
+      - name: Upload the test kit and build evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: graphics-${{ github.sha }}-${{ github.run_attempt }}
+          path: dist/
+          if-no-files-found: error

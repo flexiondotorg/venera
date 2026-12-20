@@ -24,6 +24,7 @@
 # empty volume don't last (macOS's installer clears it), hence the installer route there.
 # Recovery's bash is 3.2: nothing newer here.
 set -u
+GRAPHICS_ONLY=0
 HERE=$(cd "$(dirname "$0")" && pwd)
 ACTION=install
 VOL=""
@@ -39,7 +40,11 @@ while [ $# -gt 0 ]; do
     --no-app) APP=0 ;;
     --no-agent) AGENT=0 ;;
     --webgl) WEBGL=1 ;;
-    -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
+    -h|--help)
+      if [ $GRAPHICS_ONLY = 1 ]; then
+        echo "install-venera [install|remove] [VOLUME NAME] - graphics only, from macOS Recovery"
+      else sed -n '2,26p' "$0"; fi
+      exit 0 ;;
     *) VOL=$1 ;;
   esac
   shift
@@ -52,6 +57,10 @@ yes_no() {
   case $v in [Yy]*) return 0 ;; *) return 1 ;; esac
 }
 info() { diskutil info "$1" 2>/dev/null | awk -F': *' -v k="$2" '$1 ~ "^ *"k"$" {print $2; exit}'; }
+if [ $GRAPHICS_ONLY = 1 ]; then
+  [ $AUTO = 0 ] || die "use Disk Utility to prepare the disposable guest disk first"
+  [ $WEBGL = 0 ] || die "use install.sh inside macOS for a system-volume installation"
+fi
 [ "$(id -u)" = 0 ] || die "run it as root (macOS Recovery's Terminal is)"
 R="$HERE/Recovery"
 TGZ=$(ls "$R"/Venera-[0-9]*.tar.gz 2>/dev/null | tail -1)
@@ -130,6 +139,12 @@ INSTALLED=0
 [ -f "/Volumes/$VOL/System/Library/CoreServices/SystemVersion.plist" ] && INSTALLED=1
 
 choices() {   # the package's choices; sets VIDEO APP AGENT WEBGL (1 or 0); auto: the flags'
+  if [ $GRAPHICS_ONLY = 1 ]; then
+    VIDEO=0 APP=0 AGENT=0 WEBGL=0
+    yes_no "Install only graphics and change OpenCore security (SIP 0x203, AMFI relaxed, no system-volume copy)?" n ||
+      die "nothing changed"
+    return 0
+  fi
   if [ $AUTO = 1 ]; then
     say "The choices: hardware video $VIDEO, the Venera app $APP, the guest agent $AGENT, Safari WebGL $WEBGL"
     return 0

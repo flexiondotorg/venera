@@ -1,0 +1,102 @@
+#!/bin/bash
+# Run from a clean Actions checkout with a new dist/ directory.
+set -euo pipefail
+. packaging/UPSTREAM
+[[ $(git rev-parse HEAD) == "$GITHUB_SHA" && ! -e mesa/out ]]
+mkdir build
+work=$(mktemp -d "$RUNNER_TEMP/graphics.XXXXXX")
+export MESA_DIR="$work/mesa" MESA_TARBALL="$work/mesa-$MESA_VERSION.tar.xz"
+export MESA="$MESA_DIR" NVSRC="$work/nvidia-macos-driver"
+export RUSTUP_TOOLCHAIN="$TRANSLATOR_RUSTC" CARGO_HOME="$work/cargo"
+
+curl -fsSL --retry 3 "$MESA_URL" -o "$MESA_TARBALL"
+echo "$MESA_SHA256  $MESA_TARBALL" | shasum -a 256 -c -
+revision=87e524ab36f12d17c04626d6cf7fc3bde1cc63e4
+[[ $revision == "$TRANSLATOR_COMMIT"* ]]
+git init -q "$NVSRC"
+git -C "$NVSRC" fetch --depth=1 "$TRANSLATOR_REPO" "$revision"
+git -C "$NVSRC" checkout -q --detach FETCH_HEAD
+[[ $(git -C "$NVSRC" rev-parse HEAD) == "$revision" ]]
+
+# Venera renamed the generated classes and added a non-virtual VBL declaration in round 21.
+(
+  cd vendor/nullmoth
+  for h in accel/{iofam,re}/*.h accel/nv*.h; do
+    if [[ $h == accel/iofam/IOAccelDisplayPipe.h ]]; then
+      grep -vE '^    (//|void signalVBLInterrupt\(void \*\);$)' "$h" | cmp - "$NVSRC/kexts/NVRM/$h"
+    else
+      cmp "$h" "$NVSRC/kexts/NVRM/$h"
+    fi
+  done
+  cmp agdc/AppleGraphicsDeviceControl_re.h "$NVSRC/kexts/NVRMAGDC/AppleGraphicsDeviceControl_re.h"
+  cmp plugin/nvmtl_fetch_copy.h "$NVSRC/plugin/nvmtl_fetch_copy.h"
+  perl -pe 's/NVAccel/VirtioGPUAccel/g; s/NV/VG/g' "$NVSRC/kexts/NVRM/accel/tahoe_fwd.h" | cmp - accel/vg_tahoe_fwd.h
+)
+rustup toolchain install "$TRANSLATOR_RUSTC" --profile minimal --component rust-src
+[[ $(rustc --version) == "rustc $TRANSLATOR_RUSTC "* ]]
+xcrun metal --version || xcodebuild -downloadComponent metalToolchain
+{
+  echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+  echo "Venera $GITHUB_SHA"
+  echo "$TRANSLATOR_REPO $revision"
+  echo "$MESA_URL $MESA_SHA256"
+  uname -m
+  sw_vers
+  xcodebuild -version
+  xcrun --sdk macosx --show-sdk-version
+  xcrun clang --version
+  xcrun metal --version
+  rustc -vV
+  cargo --version
+  shasum -a 256 mesa/requirements.txt mesa/patches/*.patch packaging/translator/*.patch \
+    "$NVSRC"/translator/{wrapper,translator}/Cargo.lock vendor/nullmoth/{accel,accel/re,accel/iofam,agdc,plugin}/*.h
+} > dist/manifest.txt
+
+mesa/build-mesa.sh
+[[ $(<"$MESA_DIR/VERSION") == "$MESA_VERSION" ]]
+"$MESA_DIR/.venv/bin/pip" freeze >> dist/manifest.txt
+shasum -a 256 "$MESA_DIR/include/vulkan/vulkan_core.h" >> dist/manifest.txt
+tools/build.sh
+tools/build-translator.sh
+cmp "$NVSRC/translator/wrapper/Cargo.lock" build/translator-src/translator/wrapper/Cargo.lock
+tools/build-metal.sh
+tools/build-tools.sh
+bash packaging/graphics.sh "$PWD/build/Venera-graphics"
+cd build/Venera-graphics
+mkdir fixtures
+cp ../{vgputest,vkprobe,vkexec,acceltest,blobtest,dragtest,modetest,teartest,pngdiff,wininfo,citest,carender} ../mtl* fixtures/
+for tool in fixtures/*; do codesign -f -s - "$tool"; done
+cp ../{compute,render}.metallib ../../tools/apptest/{gpu-page,canvas-colors}.html fixtures/
+
+bundle=payload/GPUBundles/VirtioGPUMetal.bundle
+for kext in payload/OpenCore/VirtioGPU.kext payload/Extensions/VirtioGPU{Framebuffer,Accel}.kext; do
+  codesign --verify --strict "$kext"
+done
+codesign --verify --strict "$bundle"
+for lib in libvulkan_virtio.dylib libnvmtl_translate.dylib; do
+  cmp "../VirtioGPUMetal.bundle/Contents/Resources/$lib" "$bundle/Contents/Resources/$lib"
+done
+
+for binary in payload/{OpenCore,Extensions}/*.kext/Contents/MacOS/* "$bundle"/Contents/{MacOS/*,Resources/*.dylib} fixtures/*; do
+  case "$binary" in *.metallib|*.html) continue ;; esac
+  echo "Checking $binary"
+  lipo "$binary" -verify_arch x86_64
+  case "$binary" in fixtures/*|*.dylib) codesign --verify --strict "$binary" ;; esac
+  {
+    file "$binary"
+    shasum -a 256 "$binary"
+    otool -l "$binary" | awk '
+      /cmd LC_(BUILD_VERSION|VERSION_MIN_MACOSX|RPATH)$/ {n=6}
+      n>0 {print; n--}
+      $1 == "path" && $2 ~ /^\// && $2 !~ /^\/(usr\/lib|System\/Library)\// {exit 1}'
+    otool -L "$binary" | awk -v id="@rpath/${binary##*/}" '
+      {print}
+      NR > 1 && $1 !~ /^\/(usr\/lib|System\/Library)\// && $1 != id {exit 1}'
+  } >> ../../dist/manifest.txt
+  echo "$binary" >> ../../dist/imports.txt
+  nm -um "$binary" >> ../../dist/imports.txt
+done
+find . -type f -print0 | xargs -0 shasum -a 256 > ../SHA256SUMS
+mv ../SHA256SUMS .
+shasum -a 256 -c SHA256SUMS
+COPYFILE_DISABLE=1 tar -czf "../../dist/Venera-graphics-$GITHUB_SHA.tar.gz" -C .. Venera-graphics

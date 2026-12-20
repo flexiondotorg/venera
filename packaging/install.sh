@@ -38,6 +38,7 @@
 # Levels (boot-arg vgpuaccel): 4 = WindowServer composites the desktop with Metal on the host GPU (default);
 # 2 = the virtio-gpu framebuffer with the software compositor, Metal only for allow-listed test tools.
 set -u
+GRAPHICS_ONLY=0
 HERE=$(cd "$(dirname "$0")" && pwd)
 PAYLOAD=$HERE/payload
 LEVEL=4
@@ -135,11 +136,20 @@ while [ $# -gt 0 ]; do
   --video) VIDEO=1 ;;
   --no-app) NO_APP=1 ;;
   --no-agent) NO_AGENT=1 ;;
-  -h | --help) sed -n '2,34p' "$0"; exit 0 ;;
+  -h | --help)
+    if [ $GRAPHICS_ONLY = 1 ]; then
+      say "sudo ./install.sh [--level 4|2] [--oc /Volumes/EFI | --no-opencore] [--set-security] [--no-system-volume] [--dry-run]"
+      say "Graphics only. The guest agent, app and video driver are not managed."
+    else sed -n '2,34p' "$0"; fi
+    exit 0 ;;
   *) die "unknown option $1 (--help)" ;;
   esac
   shift
 done
+if [ $GRAPHICS_ONLY = 1 ]; then
+  [ $VIDEO = 0 ] || die "this package contains only graphics drivers"
+  NO_AGENT=1
+fi
 case $LEVEL in 2 | 4) ;; *) die "--level is 4 (Metal desktop) or 2 (software desktop)" ;; esac
 
 # ---- 1. the guest --------------------------------------------------------------------------------------------------
@@ -152,6 +162,7 @@ done
 # decoding wasn't asked for: left to Apple's VirtIO driver, which takes every 1af4 device and hangs on this one, the
 # boot never publishes the partitions of disks found after it (the OpenCore disk among them) -- round 11.
 if [ $VIDEO = 0 ] && ioreg -r -c IOPCIDevice -d1 -w0 2>/dev/null | grep -q '"pci1af4,1110"'; then
+  [ $GRAPHICS_ONLY = 0 ] || die "remove the host video device before installing this graphics-only package"
   say "this VM has the host's video device: adding VeneraVideo.kext anyway (without it the boot loses disks;"
   say "  to do without hardware video, take the device out on the host: install-host.sh --remove-vm VMID)"
   VIDEO=1
@@ -276,7 +287,7 @@ if [ $NO_OC = 0 ]; then
       oc_kext VeneraBalloon "Venera balloon statistics (Proxmox's memory figure)"
       CONSOLE=2
     fi
-  elif [ $NO_AGENT = 1 ]; then
+  elif [ $NO_AGENT = 1 ] && [ $GRAPHICS_ONLY = 0 ]; then
     i=0; N=$(pl -extract Kernel.Add raw -o -)
     while [ $i -lt "$N" ]; do
       case "$(pl -extract Kernel.Add.$i.BundlePath raw -o - 2>/dev/null)" in
@@ -426,7 +437,7 @@ agent_step() {
   fi
 }
 
-agent_step
+[ $GRAPHICS_ONLY = 0 ] && agent_step
 
 # ---- the first of two passes ends here: the next boot runs the rest ------------------------------------------------
 if [ $TWO_PASS = 1 ]; then
@@ -523,7 +534,7 @@ run chmod -R go-w,a+rX "$K/VirtioGPUMetal.bundle"
 for f in sysvol.sh venera-watch.sh; do run cp "$PAYLOAD/Support/$f" "$V/" && run chmod 755 "$V/$f"; done
 for f in uninstall.sh status.sh; do [ "$HERE/$f" -ef "$V/$f" ] || { run cp "$HERE/$f" "$V/" && run chmod 755 "$V/$f"; }; done
 [ $DRY = 1 ] || { cp "$HERE/VERSION" "$V/VERSION" 2>/dev/null; echo 25G342 >"$V/TESTED_BUILD"; }
-if [ $VIDEO = 1 ]; then run touch "$V/VIDEO"; else run rm -f "$V/VIDEO"; fi   # what the app checks video against
+if [ $VIDEO = 1 ]; then run touch "$V/VIDEO"; elif [ $GRAPHICS_ONLY = 0 ]; then run rm -f "$V/VIDEO"; fi
 # the translation pool's seed: Core Animation's shaders translated already (a fresh install's first boot otherwise
 # spends minutes of WindowServer's CPU translating them). A translation is named by the hash of the translator and the
 # shader's own text, so the seed is right on any macOS build: a shader a build changed just isn't found in it, and
@@ -600,7 +611,7 @@ say "Metal driver: kept in $K; $SYSVOL; watcher local.venera.watch running"
 # moving wallpaper before 0.1.10 is black (the driver passed only 64 of VideoToolbox's function constants, and its
 # stills came out empty), and macOS keeps it while the wallpaper doesn't change. Moved aside once, so each user's next
 # login exports it again; macOS makes one when there is none.
-if [ ! -e "$V/wallpaper-exports-redone" ] && [ -d /var/db/Wallpapers ]; then
+if [ $GRAPHICS_ONLY = 0 ] && [ ! -e "$V/wallpaper-exports-redone" ] && [ -d /var/db/Wallpapers ]; then
   moved=0
   for d in /var/db/Wallpapers/*/; do
     [ -f "$d/Metadata.plist" ] || continue
@@ -613,7 +624,7 @@ if [ ! -e "$V/wallpaper-exports-redone" ] && [ -d /var/db/Wallpapers ]; then
 fi
 # The Memoji picker's saved pictures (~/Library/Caches/Animoji, one per animal): drawn by 0.1.10 they came out striped
 # and mixed up, and the picker shows them again rather than drawing them. Moved aside once; the picker draws new ones.
-if [ ! -e "$V/animoji-caches-redone" ]; then
+if [ $GRAPHICS_ONLY = 0 ] && [ ! -e "$V/animoji-caches-redone" ]; then
   moved=0
   for d in /Users/*/Library/Caches/Animoji; do
     [ -d "$d" ] || continue
@@ -626,25 +637,27 @@ if [ ! -e "$V/animoji-caches-redone" ]; then
 fi
 
 # ---- 5. the Venera app ---------------------------------------------------------------------------------------------
-CUID=$(stat -f %u /dev/console)
-if [ -f /Library/LaunchAgents/local.venera.helper.plist ] && [ "$CUID" != 0 ] && [ $DRY = 0 ]; then
-  launchctl bootout "gui/$CUID/local.venera.helper" 2>/dev/null
-fi
-[ $DRY = 1 ] || pkill -x Venera 2>/dev/null
-if [ $NO_APP = 0 ] && [ -d "$PAYLOAD/Apps/Venera.app" ]; then
-  run rm -rf /Applications/Venera.app
-  run cp -R "$PAYLOAD/Apps/Venera.app" /Applications/
-  run chown -R root:wheel /Applications/Venera.app
-  run chmod -R go-w,a+rX /Applications/Venera.app
-  run cp "$PAYLOAD/Support/local.venera.helper.plist" /Library/LaunchAgents/
-  run chown root:wheel /Library/LaunchAgents/local.venera.helper.plist
-  run chmod 644 /Library/LaunchAgents/local.venera.helper.plist
-  # a user's session only: not the login window's or Setup Assistant's (_mbsetupuser, 248) at an install at startup
-  [ "$CUID" -ge 501 ] 2>/dev/null && run launchctl bootstrap "gui/$CUID" /Library/LaunchAgents/local.venera.helper.plist
-  say "Venera app: /Applications/Venera.app, started at login (local.venera.helper)"
-else
-  run rm -rf /Applications/Venera.app /Library/LaunchAgents/local.venera.helper.plist
-  say "Venera app: not installed$([ $NO_APP = 1 ] && echo " (--no-app)")"
+if [ $GRAPHICS_ONLY = 0 ]; then
+  CUID=$(stat -f %u /dev/console)
+  if [ -f /Library/LaunchAgents/local.venera.helper.plist ] && [ "$CUID" != 0 ] && [ $DRY = 0 ]; then
+    launchctl bootout "gui/$CUID/local.venera.helper" 2>/dev/null
+  fi
+  [ $DRY = 1 ] || pkill -x Venera 2>/dev/null
+  if [ $NO_APP = 0 ] && [ -d "$PAYLOAD/Apps/Venera.app" ]; then
+    run rm -rf /Applications/Venera.app
+    run cp -R "$PAYLOAD/Apps/Venera.app" /Applications/
+    run chown -R root:wheel /Applications/Venera.app
+    run chmod -R go-w,a+rX /Applications/Venera.app
+    run cp "$PAYLOAD/Support/local.venera.helper.plist" /Library/LaunchAgents/
+    run chown root:wheel /Library/LaunchAgents/local.venera.helper.plist
+    run chmod 644 /Library/LaunchAgents/local.venera.helper.plist
+    # a user's session only: not the login window's or Setup Assistant's (_mbsetupuser, 248) at an install at startup
+    [ "$CUID" -ge 501 ] 2>/dev/null && run launchctl bootstrap "gui/$CUID" /Library/LaunchAgents/local.venera.helper.plist
+    say "Venera app: /Applications/Venera.app, started at login (local.venera.helper)"
+  else
+    run rm -rf /Applications/Venera.app /Library/LaunchAgents/local.venera.helper.plist
+    say "Venera app: not installed$([ $NO_APP = 1 ] && echo " (--no-app)")"
+  fi
 fi
 
 say ""
@@ -653,7 +666,7 @@ say "If the desktop doesn't come back, the driver falls back to the software des
 say "failures; INSTALL.md, \"Recovery\", has the rest. ./status.sh shows what runs."
 # the second pass restarts by itself: at the login window right away, else after asking whoever is logged in
 finish_done
-rm -f "$V/finish-first"
+[ $DRY = 1 ] || rm -f "$V/finish-first"
 if [ $FINISH = 1 ] && [ $DRY = 0 ]; then
   restart_now "Venera finished installing. Restart to start it?"
 fi

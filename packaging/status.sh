@@ -1,5 +1,6 @@
 #!/bin/bash
 # Venera status: what runs, in the macOS guest (root for the logs: sudo ./status.sh).
+GRAPHICS_ONLY=0
 echo "Venera $(cat '/Library/Application Support/Venera/VERSION' 2>/dev/null || echo '(not installed by install.sh)')"
 echo "macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)); boot-args: $(nvram boot-args 2>/dev/null | cut -f2-)"
 echo
@@ -20,7 +21,10 @@ echo "  authenticated root: $(csrutil authenticated-root status 2>/dev/null | gr
 launchctl print system/local.venera.watch >/dev/null 2>&1 && echo "  watcher: local.venera.watch loaded" ||
   echo "  watcher: not loaded"
 tail -2 "/Library/Application Support/Venera/watch.log" 2>/dev/null | sed 's/^/    /' 
-if launchctl print system/local.venera.agent >/dev/null 2>&1; then
+if [ $GRAPHICS_ONLY = 1 ]; then
+  launchctl print system/com.apple.AppleQEMUGuestAgent >/dev/null 2>&1 && echo "  AppleQEMUGuestAgent: loaded" ||
+    echo "  AppleQEMUGuestAgent: not loaded"
+elif launchctl print system/local.venera.agent >/dev/null 2>&1; then
   echo "  guest agent: local.venera.agent loaded ($(tail -1 /var/log/venera-agent.log 2>/dev/null | cut -c21- | cut -c1-90))"
   ioreg -rc VeneraConsole -d1 -w0 2>/dev/null | sed -n 's/.*"VeneraConsolePorts" = (\(.*\))/    VeneraConsole ports: \1/p' 
   ioreg -rc VeneraBalloon -d1 -w0 2>/dev/null | sed -n 's/.*"VeneraBalloonState" = "\(.*\)"/    VeneraBalloon (Proxmox'"'"'s memory figure): \1/p'

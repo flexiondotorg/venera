@@ -11,6 +11,7 @@
 # backed up first). SIP and amfi_get_out_of_my_way are left as they are: put them back from a config.plist backup
 # (EFI/OC/config.plist.venera-*) or by hand. Then reboot: the VM is back on the firmware's framebuffer.
 set -u
+GRAPHICS_ONLY=0
 OC_ROOT=
 NO_OC=0
 DRY=0
@@ -36,7 +37,12 @@ while [ $# -gt 0 ]; do
   --no-opencore) NO_OC=1 ;;
   --dry-run) DRY=1 ;;
   --at-boot) AT_BOOT=1 ;;
-  -h | --help) sed -n '2,13p' "$0"; exit 0 ;;
+  -h | --help)
+    if [ $GRAPHICS_ONLY = 1 ]; then
+      say "sudo ./uninstall.sh [--oc /Volumes/EFI | --no-opencore] [--dry-run] [--at-boot]"
+      say "Removes only the graphics driver. Restore security settings separately."
+    else sed -n '2,13p' "$0"; fi
+    exit 0 ;;
   *) die "unknown option $1 (--help)" ;;
   esac
   shift
@@ -44,17 +50,19 @@ done
 [ "$(id -u)" = 0 ] || die "run as root: sudo $0"
 if [ $AT_BOOT = 1 ]; then   # once only, whatever happens
   printf '\n%s Venera: removing it at startup (install-venera remove)\n' "$(date '+%F %T')"
-  rm -f /Library/LaunchDaemons/local.venera.remove.plist
+  run rm -f /Library/LaunchDaemons/local.venera.remove.plist
 fi
 
 # ---- the app, the watcher, the Metal driver and its files ------------------------------------------------------------
-CUID=$(stat -f %u /dev/console)
-if [ -f /Library/LaunchAgents/local.venera.helper.plist ]; then
-  [ $DRY = 1 ] || { [ "$CUID" != 0 ] && launchctl bootout "gui/$CUID/local.venera.helper" 2>/dev/null; }
-  run rm -f /Library/LaunchAgents/local.venera.helper.plist
+if [ $GRAPHICS_ONLY = 0 ]; then
+  CUID=$(stat -f %u /dev/console)
+  if [ -f /Library/LaunchAgents/local.venera.helper.plist ]; then
+    [ $DRY = 1 ] || { [ "$CUID" != 0 ] && launchctl bootout "gui/$CUID/local.venera.helper" 2>/dev/null; }
+    run rm -f /Library/LaunchAgents/local.venera.helper.plist
+  fi
+  [ $DRY = 1 ] || pkill -x Venera 2>/dev/null
+  [ -d /Applications/Venera.app ] && run rm -rf /Applications/Venera.app
 fi
-[ $DRY = 1 ] || pkill -x Venera 2>/dev/null
-[ -d /Applications/Venera.app ] && run rm -rf /Applications/Venera.app
 # an install's second pass that hasn't run yet
 if [ -f /Library/LaunchDaemons/local.venera.finish.plist ]; then
   run rm -f /Library/LaunchDaemons/local.venera.finish.plist "/Library/Application Support/Venera/finish-args" "/Library/Application Support/Venera/finish-tries"
@@ -77,7 +85,7 @@ run rm -rf /Library/GPUBundles/VirtioGPUMetal.bundle /Library/GPUBundles/Venera
 # the Retina display override (Venera's, for QEMU's display)
 OVR=/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-4914
 [ -e "$OVR/DisplayProductID-1234" ] && run rm -f "$OVR/DisplayProductID-1234"
-[ -d "$OVR" ] && rmdir "$OVR" 2>/dev/null
+[ -d "$OVR" ] && run rmdir "$OVR" 2>/dev/null
 for f in /Library/GPUBundles/VirtioGPUMetal-*; do [ -e "$f" ] && run rm -f "$f"; done
 # translated shaders (and WindowServer's display snapshots) every process kept, in its own cache folder
 # These folders are the users': root never walks one with rm (a user could swap a folder for a link mid-delete and
@@ -92,13 +100,13 @@ while IFS= read -r d; do
   fi
 done < <(find /private/var/folders /Users/*/Library/Containers -type d -name local.homelab.VirtioGPUMetal -prune 2>/dev/null)
 # the clipboard agent, in the console user's session
-if [ -f /Library/LaunchAgents/local.venera.clipboard.plist ]; then
+if [ $GRAPHICS_ONLY = 0 ] && [ -f /Library/LaunchAgents/local.venera.clipboard.plist ]; then
   [ $DRY = 1 ] || { [ "$CUID" -ge 501 ] 2>/dev/null && launchctl bootout "gui/$CUID/local.venera.clipboard" 2>/dev/null; }
   run rm -f /Library/LaunchAgents/local.venera.clipboard.plist
 fi
 # the guest agent, stopped by a one-time job once this has finished (it may be carrying this very uninstall: stopping
 # it now would end this script with it), and mac-guest-agent back if Venera's took its place
-if [ -f /Library/LaunchDaemons/local.venera.agent.plist ]; then
+if [ $GRAPHICS_ONLY = 0 ] && [ -f /Library/LaunchDaemons/local.venera.agent.plist ]; then
   run rm -f /Library/LaunchDaemons/local.venera.agent.plist
   START=""
   if [ -f "/Library/Application Support/Venera/replaced/com.macos.guest-agent.plist" ]; then
@@ -123,9 +131,17 @@ PL
   fi
   say "guest agent: local.venera.agent stops once this has finished"
 fi
-run rm -rf "/Library/Application Support/Venera"
-# the installer package's receipts (Install Venera.pkg), so a reinstall starts clean
-for r in $(pkgutil --pkgs 2>/dev/null | grep '^local\.homelab\.venera\.'); do run pkgutil --forget "$r" >/dev/null; done
+V="/Library/Application Support/Venera"
+if [ $GRAPHICS_ONLY = 1 ]; then
+  run rm -rf "$V/release"
+  run rm -f "$V"/{sysvol.sh,venera-watch.sh,uninstall.sh,status.sh,VERSION,TESTED_BUILD,NO_SYSVOL,watch-state,watch.log,finish-first}
+  run rmdir "$V" 2>/dev/null
+  receipts='^local\.homelab\.venera\.graphics(\.stage)?$'
+else
+  run rm -rf "$V"
+  receipts='^local\.homelab\.venera\.'
+fi
+for r in $(pkgutil --pkgs 2>/dev/null | grep -E "$receipts"); do run pkgutil --forget "$r" >/dev/null; done
 
 # ---- the Auxiliary KC ----------------------------------------------------------------------------------------------
 KC=/Library/KernelCollections/AuxiliaryKernelExtensions.kc
@@ -184,8 +200,8 @@ if [ $NO_OC = 0 ]; then
     i=$((N - 1))
     # VeneraVideo stays while the host still gives this VM its video device (1af4:1110): without it, Apple's VirtIO
     # driver takes the device and hangs on it, and the boot never publishes the OpenCore disk's partitions (round 11)
-    KEEP_VIDEO=0
-    if ioreg -r -c IOPCIDevice -d1 -w0 2>/dev/null | grep -q '"pci1af4,1110"'; then
+    KEEP_VIDEO=$GRAPHICS_ONLY
+    if [ $GRAPHICS_ONLY = 0 ] && ioreg -r -c IOPCIDevice -d1 -w0 2>/dev/null | grep -q '"pci1af4,1110"'; then
       KEEP_VIDEO=1
       say "OpenCore: keeping VeneraVideo.kext: the host still gives this VM its video device. Take it out on the host"
       say "  (install-host.sh --remove-vm VMID), start the VM again, then run this again to remove VeneraVideo too."
@@ -194,13 +210,13 @@ if [ $NO_OC = 0 ]; then
       case "$(pl -extract Kernel.Add.$i.BundlePath raw -o - 2>/dev/null)" in
       VirtioGPU.kext) run pl -remove Kernel.Add.$i ;;
       VeneraVideo.kext) [ $KEEP_VIDEO = 1 ] || run pl -remove Kernel.Add.$i ;;
-      VeneraConsole.kext | VeneraBalloon.kext) run pl -remove Kernel.Add.$i ;;
+      VeneraConsole.kext | VeneraBalloon.kext) [ $GRAPHICS_ONLY = 0 ] && run pl -remove Kernel.Add.$i ;;
       esac
       i=$((i - 1))
     done
     run rm -rf "$OC_ROOT/EFI/OC/Kexts/VirtioGPU.kext"
     [ $KEEP_VIDEO = 1 ] || run rm -rf "$OC_ROOT/EFI/OC/Kexts/VeneraVideo.kext"
-    run rm -rf "$OC_ROOT/EFI/OC/Kexts/VeneraConsole.kext" "$OC_ROOT/EFI/OC/Kexts/VeneraBalloon.kext"
+    [ $GRAPHICS_ONLY = 0 ] && run rm -rf "$OC_ROOT/EFI/OC/Kexts/VeneraConsole.kext" "$OC_ROOT/EFI/OC/Kexts/VeneraBalloon.kext"
     OCARGS=$(pl -extract "NVRAM.Add.$GUID.boot-args" raw -o - 2>/dev/null)
     NEW=
     for a in $OCARGS; do
@@ -211,7 +227,7 @@ if [ $NO_OC = 0 ]; then
       cp "$BACKUP" "$CONFIG"
       die "config.plist didn't validate after the edit; restored the backup"
     }
-    say "OpenCore: VirtioGPU.kext$([ $KEEP_VIDEO = 1 ] || echo ", VeneraVideo.kext"), VeneraConsole.kext, VeneraBalloon.kext removed, boot-args \"${NEW# }\" (backup: $BACKUP)"
+    say "OpenCore: VirtioGPU.kext$([ $KEEP_VIDEO = 1 ] || echo ", VeneraVideo.kext")$([ $GRAPHICS_ONLY = 0 ] && echo ", VeneraConsole.kext, VeneraBalloon.kext") removed, boot-args \"${NEW# }\" (backup: $BACKUP)"
     cleanup
   fi
 fi
