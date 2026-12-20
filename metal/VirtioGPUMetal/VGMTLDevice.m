@@ -249,7 +249,10 @@ id vg_compute_reflection(id<MTLFunction> fn);   // VGMTLReflection.m
 // Properties the base class implements (NV's list, NVMTLDevice.m): no ivars or accessors of ours.
 @dynamic depth24Stencil8PixelFormatSupported, headless, location, locationNumber, lowPower,
     maxArgumentBufferSamplerCount, maxTransferRate, peerCount, peerGroupID, peerIndex, registryID, removable,
-    sparseTileSizeInBytes, supportsPlacementSparse;
+    sparseTileSizeInBytes;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+@dynamic supportsPlacementSparse;
+#endif
 
 + (void)load {
     // MTLAddDevice asserts MTLDeviceSPI too, Metal's private protocol (no header): adopt the runtime's own object.
