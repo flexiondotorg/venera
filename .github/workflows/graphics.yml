@@ -25,7 +25,7 @@ jobs:
         run: |
           for name in VirtioGPU VirtioGPUFramebuffer VirtioGPUAccel; do
             binary="$name.kext/Contents/MacOS/$name"
-            lipo -verify_arch x86_64 "$binary"
+            lipo "$binary" -verify_arch x86_64
             codesign --verify --strict "$name.kext"
             shasum -a 256 "$binary"
           done
