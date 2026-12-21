@@ -483,6 +483,16 @@ VkDescriptorSet vg_write_set(VGMTLCommandBuffer *cmd, VkDescriptorSetLayout dsl,
                       cmd, b, root->_surface ? IOSurfaceGetID(root->_surface) : 0, tex, root, tex->_image,
                       iinfo[i].imageView, (unsigned long)tex->_pixelFormat, tex->_format);
             }
+            if (type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && !strcmp(getprogname(), "iconservicesagent") && vg_synclog()) {
+                VGMTLTexture *root = tex->_parent ?: tex;
+                if (root->_surface && IOSurfaceGetPixelFormat(root->_surface) == 'LA08') {
+                    MTLTextureSwizzleChannels s = tex->_swz;
+                    vglog("synclog tint sample: cb %p %s b%u s%u tex %p root %p pf%lu usage%lx swz%u,%u,%u,%u view=%s",
+                          cmd, who.UTF8String, b, IOSurfaceGetID(root->_surface), tex, root, (unsigned long)tex->_pixelFormat,
+                          (unsigned long)tex->_usage, (unsigned)s.red, (unsigned)s.green, (unsigned)s.blue, (unsigned)s.alpha,
+                          iinfo[i].imageView == tex->_sampleView && tex->_sampleView ? "LA" : "ordinary");
+                }
+            }
             if (type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
                 [cmd fail:[NSString stringWithFormat:@"%@: combined image-samplers aren't supported yet", who]];
                 return VK_NULL_HANDLE;

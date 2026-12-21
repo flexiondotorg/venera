@@ -1126,6 +1126,24 @@ static BOOL vg_passlog(void) {
             }
         }
         BOOL ok = [self prepareDrawInner:type];
+        if (ok && !detailed && !strcmp(getprogname(), "iconservicesagent")) {
+            for (uint32_t i = 0; i < _ncolor && i < _pso->_ncolor; i++) {
+                VGMTLTexture *t = _colorTex[i];
+                if (!t || !_colorInfo[i].imageView) {
+                    continue;
+                }
+                VGMTLTexture *root = t->_parent ?: t;
+                if (root->_surface && IOSurfaceGetPixelFormat(root->_surface) == 'LA08') {
+                    const VkPipelineColorBlendAttachmentState *b = &_pso->_blend[i];
+                    vglog("synclog tint target: cb %p %s c%u s%u tex %p root %p pf%lu usage%lx la%u load%u "
+                          "wm%x blend%u rgb(%u,%u op%u) a(%u,%u op%u)",
+                          _owner, _pso->_name.UTF8String, i, IOSurfaceGetID(root->_surface), t, root,
+                          (unsigned long)t->_pixelFormat, (unsigned long)t->_usage, (_laMask >> i) & 1u,
+                          _colorInfo[i].loadOp, b->colorWriteMask, b->blendEnable, b->srcColorBlendFactor,
+                          b->dstColorBlendFactor, b->colorBlendOp, b->srcAlphaBlendFactor, b->dstAlphaBlendFactor, b->alphaBlendOp);
+                }
+            }
+        }
         _dbgRefused += !ok;
         return ok;
     }
