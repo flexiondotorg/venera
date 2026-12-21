@@ -6,6 +6,11 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+@protocol CIExternLibrary <MTLLibrary>
+- (NSArray<NSString *> *)externFunctionNames;
+- (id<MTLFunction>)newExternFunctionWithName:(NSString *)name;
+@end
+
 static int failures, ran;
 
 static BOOL pixel(CIContext *ctx, CIImage *img, CGPoint at, uint8_t out[4]) {
@@ -46,6 +51,23 @@ int main(int argc, char **argv) {
         printf("device: %s\n", dev ? dev.name.UTF8String : "(none)");
         if (!dev) {
             return 2;
+        }
+        if (only && !strcmp(only, "extern")) {
+            NSURL *url = [[NSBundle bundleForClass:CIContext.class] URLForResource:@"ci_stdlib" withExtension:@"metallib"];
+            if (!url) {
+                fprintf(stderr, "ci_stdlib.metallib unavailable\n");
+                return 2;
+            }
+            NSError *error = nil;
+            id<CIExternLibrary> lib = (id)[dev newLibraryWithURL:url error:&error];
+            NSString *name = @"_ci_clamp_to_alpha";
+            BOOL listed = [lib respondsToSelector:@selector(externFunctionNames)] && [[lib externFunctionNames] containsObject:name];
+            id<MTLFunction> fn = listed && [lib respondsToSelector:@selector(newExternFunctionWithName:)]
+                                     ? [lib newExternFunctionWithName:name] : nil;
+            BOOL ok = [fn.name isEqualToString:name];
+            printf("extern %s %s listed=%d type=%lu %s\n", name.UTF8String, ok ? "ok" : "FAIL", listed,
+                   (unsigned long)fn.functionType, error.localizedDescription.UTF8String ?: "");
+            return ok ? 0 : 1;
         }
         CIImage *red = [[CIImage imageWithColor:[CIColor colorWithRed:0.8 green:0.2 blue:0.1]] imageByCroppingToRect:CGRectMake(0, 0, 64, 64)];
         CIImage *grad = [[CIFilter filterWithName:@"CILinearGradient"

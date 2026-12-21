@@ -1365,6 +1365,8 @@ static NSError *vg_lib_error(NSString *what) {
     // module to IR text costs; AvatarKit's VFX library has 585 and its processes asked for a few dozen, so the
     // Memoji pickers spent ~30 s of CPU at every start converting them all. Each is converted when first asked for.
     NSMutableDictionary<NSString *, NSData *> *_pending;
+    NSSet<NSString *> *_externNames;   // TYPE 5 definitions, not the symbols needed by the linker
+    NSArray<NSString *> *_entryNames;  // ordinary names when Core Image lists externs separately
     NSArray<NSData *> *_blobs;       // every module of the metallib (listed or not), for vg_library_modules
     NSMutableSet<NSValue *> *_read;  // the ones converted
     BOOL _noVisible;
@@ -1422,7 +1424,11 @@ static VGMTLFunction *vg_function_by_cxx_name(NSDictionary<NSString *, VGMTLFunc
 static VGMTLFunction *vg_library_read(VGMTLLibrary *lib, NSData *blob, NSString *key, NSString *name);
 // The pending module named `name` (or, for a name in a namespace, one whose table name starts with its C++ symbol),
 // converted and its functions added; then the function. Under the library's lock.
-static VGMTLFunction *vg_library_function(VGMTLLibrary *lib, NSString *name) {
+static VGMTLFunction *vg_library_function(VGMTLLibrary *lib, NSString *name, BOOL external) {
+    if (external ? ![lib->_externNames containsObject:name]
+                 : lib->_entryNames && ![lib->_entryNames containsObject:name]) {
+        return nil;
+    }
     @synchronized(lib) {
         VGMTLFunction *f = lib->_functions[name] ?: vg_function_by_cxx_name(lib->_functions, name);
         if (f || !lib->_pending.count) {
@@ -1533,6 +1539,9 @@ static NSArray<NSString *> *vg_library_modules(VGMTLLibrary *lib) {
     return self;
 }
 - (NSArray<NSString *> *)functionNames {
+    if (_entryNames) {
+        return _entryNames;
+    }
     @synchronized(self) {
         if (!_pending.count) {
             return _functions.allKeys;
@@ -1544,8 +1553,17 @@ static NSArray<NSString *> *vg_library_modules(VGMTLLibrary *lib) {
 }
 - (NSData *)vgRaw { return _raw; }
 - (VGMTLLibrary *)vgSelf { return self; }
-// What the library calls and doesn't define, linked from dynamic libraries (Core Image asks).
-- (NSArray<NSString *> *)externFunctionNames { return vg_undefined_externs(vg_library_modules(self)).allObjects; }
+- (NSArray<NSString *> *)externFunctionNames {
+    return _externNames.allObjects ?: vg_undefined_externs(vg_library_modules(self)).allObjects;
+}
+- (id<MTLFunction>)newExternFunctionWithName:(NSString *)name {
+    VGMTLFunction *f = vg_library_function(self, name, YES);
+    if (getenv("VGMTL_CI_EXPORTS") &&
+        (!f || [name isEqualToString:@"CUIHueSaturationKernel"] || [name isEqualToString:@"_ci_clamp_to_alpha"])) {
+        vglog("library: extern %s type %lu", name.UTF8String, (unsigned long)f.functionType);
+    }
+    return f;
+}
 // A name in a namespace ("Clear::clear_vertex", Maps) is the entry's C++ symbol: _ZN5Clear12clear_vertexE...
 static VGMTLFunction *vg_function_by_cxx_name(NSDictionary<NSString *, VGMTLFunction *> *fns, NSString *name) {
     NSArray *parts = [name componentsSeparatedByString:@"::"];
@@ -1567,7 +1585,7 @@ static VGMTLFunction *vg_function_by_cxx_name(NSDictionary<NSString *, VGMTLFunc
 - (MTLLibraryType)type { return MTLLibraryTypeExecutable; }
 - (NSString *)installName { return nil; }
 - (id<MTLFunction>)newFunctionWithName:(NSString *)name {
-    VGMTLFunction *f = vg_library_function(self, name);
+    VGMTLFunction *f = vg_library_function(self, name, NO);
     if (!f) {
         vglog("library: no function %s", name.UTF8String);
     }
@@ -1579,7 +1597,7 @@ static VGMTLFunction *vg_function_by_cxx_name(NSDictionary<NSString *, VGMTLFunc
     if (error) {
         *error = nil;
     }
-    VGMTLFunction *f = vg_library_function(self, name);
+    VGMTLFunction *f = vg_library_function(self, name, NO);
     if (!f) {
         vglog("library: no function %s", name.UTF8String);
         if (error) {
@@ -1826,7 +1844,8 @@ static void vg_library_add_module(id<MTLDevice> device, NSString *ll, BOOL noVis
 // one, or any entry doesn't check out, or it names no module (then the whole library is read as before). entriesOnly: only vertex, fragment
 // and kernel functions (TYPE 0-2), as the old reading listed a library loaded without its visible functions (Core
 // Image's: it asks for every name a library lists).
-static NSDictionary<NSString *, NSData *> *vg_metallib_table(NSData *lib, BOOL entriesOnly, NSArray **all) {
+static NSDictionary<NSString *, NSData *> *vg_metallib_table(NSData *lib, BOOL entriesOnly, NSArray **all,
+                                                            NSMutableDictionary *exports) {
     const uint8_t *b = lib.bytes;
     NSUInteger n = lib.length;
     if (n < 0x5c || memcmp(b, "MTLB", 4)) {
@@ -1898,6 +1917,9 @@ static NSDictionary<NSString *, NSData *> *vg_metallib_table(NSData *lib, BOOL e
         if (!entriesOnly || (type >= 0 && type <= 2)) {
             t[name] = blob;
         }
+        if (type == 5) {
+            exports[name] = blob;
+        }
         at = eend;
     }
     if (all) {
@@ -1919,13 +1941,26 @@ id<MTLLibrary> vg_new_library(id<MTLDevice> device, NSData *lib, NSError **error
     if (eager < 0) {
         eager = getenv("VGMTL_EAGER_LIB") || vg_debug_flag("eagerlib");
     }
-    NSDictionary *table = eager ? nil : vg_metallib_table(lib, gNoVisible, &all);
+    NSMutableDictionary *exports = [NSMutableDictionary dictionary];
+    NSDictionary *table = eager ? nil : vg_metallib_table(lib, gNoVisible, &all, exports);
     if (table) {
         VGMTLLibrary *l = [[VGMTLLibrary alloc] initWithDevice:device functions:@{}];
         l->_pending = [table mutableCopy];
         l->_blobs = all;
         l->_read = [NSMutableSet set];
-        l->_noVisible = gNoVisible;
+        const char *mode = getenv("VGMTL_CI_EXPORTS");
+        if (mode && (!strcmp(mode, "none") || (!strcmp(mode, "coreui") && !exports[@"CUIHueSaturationKernel"]) ||
+                     (!strcmp(mode, "standard") && !exports[@"_ci_clamp_to_alpha"]))) {
+            [exports removeAllObjects];
+        }
+        if (exports.count) {
+            l->_externNames = [NSSet setWithArray:exports.allKeys];
+            if (gNoVisible) {
+                l->_entryNames = table.allKeys;
+                [l->_pending addEntriesFromDictionary:exports];
+            }
+        }
+        l->_noVisible = gNoVisible && !exports.count;
         l->_raw = lib;
         vglog("library: %lu bytes, %lu functions listed, each read when first asked for", (unsigned long)lib.length,
               (unsigned long)table.count);
@@ -2127,17 +2162,12 @@ id<MTLFunction> vg_function_from_ll(id<MTLDevice> device, NSString *ll, NSString
 // (lanczos: "owned Load violates its pointer-pointee contract") while Core Image doesn't fall back; without them it
 // compiles its filters from source, which translates.
 id<MTLLibrary> vg_new_library_from_url(id<MTLDevice> device, NSData *lib, NSURL *url, NSError **error) {
-    BOOL filtered = [url.path containsString:@"/CoreImage.framework/"];
-    BOOL trace = filtered && vg_debug_flag("stitchlog");
-    // Test the four Sonoma filter and standard libraries independently. The trace alone changes no names.
-    BOOL expose = trace && [url.path hasPrefix:@"/System/Library/Frameworks/CoreImage.framework/"] &&
-                  [url.lastPathComponent hasPrefix:@"ci_"] && vg_debug_flag(url.lastPathComponent.UTF8String);
-    gNoVisible = filtered && !expose;
+    gNoVisible = [url.path containsString:@"/CoreImage.framework/"];
     id<MTLLibrary> l = vg_new_library(device, lib, error);
+    BOOL filtered = gNoVisible;
     gNoVisible = NO;
-    if (trace) {
-        vglog("stitchlog %s: %s, %lu names", expose ? "visible" : "entries only", url.lastPathComponent.UTF8String,
-              (unsigned long)l.functionNames.count);
+    if (filtered && vg_debug_flag("stitchlog")) {
+        vglog("stitchlog entries only: %s, %lu names", url.lastPathComponent.UTF8String, (unsigned long)l.functionNames.count);
     }
     return l;
 }
