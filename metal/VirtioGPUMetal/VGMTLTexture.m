@@ -1080,12 +1080,15 @@ os_unfair_lock gVgSurfaceSync = OS_UNFAIR_LOCK_INIT;
     [self copyRegion:region level:level slice:slice bytes:(void *)bytes bytesPerRow:bpr bytesPerImage:bpi toImage:YES];
 }
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)bpr fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level {
-    vg_surface_pull(self);
-    [self copyRegion:region level:level slice:0 bytes:bytes bytesPerRow:bpr bytesPerImage:0 toImage:NO];
+    if (vg_surface_pull(self)) {
+        [self copyRegion:region level:level slice:0 bytes:bytes bytesPerRow:bpr bytesPerImage:0 toImage:NO];
+    }
 }
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)bpr bytesPerImage:(NSUInteger)bpi fromRegion:(MTLRegion)region
      mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice {
-    [self copyRegion:region level:level slice:slice bytes:bytes bytesPerRow:bpr bytesPerImage:bpi toImage:NO];
+    if (vg_surface_pull(self)) {
+        [self copyRegion:region level:level slice:slice bytes:bytes bytesPerRow:bpr bytesPerImage:bpi toImage:NO];
+    }
 }
 @end
 
@@ -1610,8 +1613,8 @@ static BOOL vg_siblings_on(void);
 @implementation VGSurfaceGroup
 @end
 
-void vg_surface_pull(VGMTLTexture *t) {
-    if (t && t->_parent) {
+BOOL vg_surface_pull(VGMTLTexture *t) {
+    while (t && t->_parent) {
         t = t->_parent;   // a view reads what its texture's surface or buffer holds
     }
     if (t && t->_srcBuffer) {
@@ -1619,16 +1622,16 @@ void vg_surface_pull(VGMTLTexture *t) {
         const vg_format *bf = vg_format_of(t->_pixelFormat);
         VkBuffer buf = vg_vkbuffer(t->_srcBuffer);   // also brings a no-copy buffer's CPU writes over
         if (!bf || !buf) {
-            return;
+            return YES;   // preserve non-IOSurface behaviour
         }
         VkBufferImageCopy c = {t->_srcOffset, (uint32_t)(t->_srcBpr / bf->bytes), (uint32_t)t->_height,
                                {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0},
                                {(uint32_t)t->_width, (uint32_t)t->_height, 1}};
         vg_pending_copy(buf, t->_image, &c, NULL);   // ahead of the next submit (the one that reads it)
-        return;
+        return YES;
     }
     if (!t || !t->_surface) {
-        return;
+        return YES;
     }
     // One lock for every surface's sync state (round 21): a write-back takes it from reading the seed to recording
     // the one its unlock made, so this check never sees the seed its write lock bumped before it is recorded (that
@@ -1640,7 +1643,8 @@ void vg_surface_pull(VGMTLTexture *t) {
     do {
         uint32_t seed = IOSurfaceGetSeed(t->_surface);
         if (!vg_writeback_ready(t->_surface, seed, deadline)) {
-            return;
+            vglog("surface %u: publication not ready for seed %u", IOSurfaceGetID(t->_surface), seed);
+            return NO;
         }
         os_unfair_lock_lock(&gVgSurfaceSync);
         kern_return_t result = vg_surface_pull_locked(t, seed);
@@ -1648,10 +1652,16 @@ void vg_surface_pull(VGMTLTexture *t) {
             vg_sibling_sync_locked(t);
         }
         os_unfair_lock_unlock(&gVgSurfaceSync);
+        if (result == KERN_SUCCESS) {
+            return YES;
+        }
         if (result != kIOReturnNotReady) {
-            return;
+            vglog("surface %u: pull failed (%d)", IOSurfaceGetID(t->_surface), result);
+            return NO;
         }
     } while (vg_now() < deadline);
+    vglog("surface %u: pull timed out", IOSurfaceGetID(t->_surface));
+    return NO;
 }
 
 void vg_surface_gpu_wrote(VGMTLTexture *t) {

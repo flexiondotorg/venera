@@ -846,7 +846,9 @@ static void vg_set_texture(VGMTLCommandBuffer *cmd, vg_stage_bindings *t, id<MTL
         t->tex[i] = [(NSObject *)tex isKindOfClass:[VGMTLTexture class]] ? (VGMTLTexture *)tex : nil;
         if (tex) {
             [cmd->_keep addObject:tex];
-            vg_surface_pull(t->tex[i]);   // synchronous, before this command buffer runs
+            if (!vg_surface_pull(t->tex[i])) {
+                [cmd fail:@"could not pull IOSurface for render texture"];
+            }
         }
     }
 }
@@ -2193,8 +2195,9 @@ static VkAttachmentStoreOp vg_store(MTLStoreAction a) {
         // surface holds, not leftovers.
         // (An immediate-mode GPU's "don't care" keeps the pixels too, and apps written on one can count on it.)
         const BOOL surfaceKeep = c.loadAction == MTLLoadActionDontCare && (t->_surface || (t->_parent && t->_parent->_surface));
-        if (c.loadAction == MTLLoadActionLoad || surfaceKeep) {
-            vg_surface_pull(t);
+        if ((c.loadAction == MTLLoadActionLoad || surfaceKeep) && !vg_surface_pull(t)) {
+            [self fail:@"could not pull IOSurface for render attachment"];
+            return nil;
         }
         color[i].imageView = target->_view;
         color[i].loadOp = surfaceKeep ? VK_ATTACHMENT_LOAD_OP_LOAD : vg_load(c.loadAction);

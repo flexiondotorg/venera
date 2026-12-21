@@ -1011,7 +1011,10 @@ VkBuffer vg_vkbuffer(id<MTLBuffer> b) {
         _t.tex[index] = [(NSObject *)texture isKindOfClass:[VGMTLTexture class]] ? (VGMTLTexture *)texture : nil;
         if (texture) {
             [_owner->_keep addObject:texture];
-            vg_surface_pull(_t.tex[index]);
+            if (!vg_surface_pull(_t.tex[index])) {
+                [_owner fail:@"could not pull IOSurface for compute texture"];
+                return;
+            }
             if (texture.usage & MTLTextureUsageShaderWrite) {
                 vg_cmd_wrote(_owner, _t.tex[index]);
             }
@@ -1281,7 +1284,10 @@ static VGMTLTexture *vg_blit_texture(VGMTLCommandBuffer *cmd, id<MTLTexture> t, 
     // must hold what the surface does first, or what the CPU drew outside the copied region is overwritten with stale
     // pixels (5d: Safari's page, grown from 466 to 608 rows by a GPU copy of the old rows, lost the CPU-painted strip
     // below them for good -- a black band). A pull is nothing when the surface hasn't changed.
-    vg_surface_pull(v);
+    if (!vg_surface_pull(v)) {
+        [cmd fail:@"could not pull IOSurface for blit"];
+        return nil;
+    }
     if (writes) {
         vg_cmd_wrote(cmd, v);
     }

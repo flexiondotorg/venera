@@ -107,7 +107,7 @@ void vg_texture_share_dealloc(VGMTLTexture *t);
 
 // The surface's CPU contents -> the image, when the surface changed since the image last matched it (synchronous);
 // then, when another image of the same surface plane holds a newer GPU write, a GPU copy from it (deferred work).
-void vg_surface_pull(VGMTLTexture *t);
+BOOL vg_surface_pull(VGMTLTexture *t);
 // A submitted command buffer wrote root t on the GPU: its image is now the surface's newest (round 23).
 void vg_surface_gpu_wrote(VGMTLTexture *t);
 // t's write-back made the surface's seed `seed` from `before`, nobody else having written: its siblings that matched
