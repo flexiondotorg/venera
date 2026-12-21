@@ -2127,12 +2127,17 @@ id<MTLFunction> vg_function_from_ll(id<MTLDevice> device, NSString *ll, NSString
 // (lanczos: "owned Load violates its pointer-pointee contract") while Core Image doesn't fall back; without them it
 // compiles its filters from source, which translates.
 id<MTLLibrary> vg_new_library_from_url(id<MTLDevice> device, NSData *lib, NSURL *url, NSError **error) {
-    gNoVisible = [url.path containsString:@"/CoreImage.framework/"];
+    BOOL filtered = [url.path containsString:@"/CoreImage.framework/"];
+    BOOL trace = filtered && vg_debug_flag("stitchlog");
+    // Test the four Sonoma filter and standard libraries independently. The trace alone changes no names.
+    BOOL expose = trace && [url.path hasPrefix:@"/System/Library/Frameworks/CoreImage.framework/"] &&
+                  [url.lastPathComponent hasPrefix:@"ci_"] && vg_debug_flag(url.lastPathComponent.UTF8String);
+    gNoVisible = filtered && !expose;
     id<MTLLibrary> l = vg_new_library(device, lib, error);
-    BOOL filtered = gNoVisible;
     gNoVisible = NO;
-    if (filtered && vg_debug_flag("stitchlog")) {
-        vglog("stitchlog entries only: %s, %lu names", url.lastPathComponent.UTF8String, (unsigned long)l.functionNames.count);
+    if (trace) {
+        vglog("stitchlog %s: %s, %lu names", expose ? "visible" : "entries only", url.lastPathComponent.UTF8String,
+              (unsigned long)l.functionNames.count);
     }
     return l;
 }
