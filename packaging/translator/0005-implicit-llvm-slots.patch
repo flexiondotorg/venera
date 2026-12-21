@@ -1,0 +1,105 @@
+Venera's change to NullMoth's metal2vulkan translator (LGPL-3.0-or-later, packaging/UPSTREAM's TRANSLATOR_COMMIT):
+older LLVM printers omit the names of numbered arguments and put numeric block labels in comments. Restore both
+before function constant folding and native lowering. Named arguments do not consume a slot. The next number after
+the arguments belongs to the implicit entry block. This fixes the missing SSA names and block labels in shaders
+on Monterey and Ventura.
+
+--- a/translator/translator/src/fc_air_specialize.rs
++++ b/translator/translator/src/fc_air_specialize.rs
+@@ -20,2 +20,4 @@
+     }
++    let specialized = crate::native::explicit_llvm_slots(&specialized)
++        .map(Cow::Owned).unwrap_or(specialized);
+     Ok(match crate::fc_fold::fold_specialized_air(&specialized) {
+--- a/translator/translator/src/native/mod.rs
++++ b/translator/translator/src/native/mod.rs
+@@ -22,2 +22,3 @@
+ mod parse;
++pub(crate) use parse::explicit_llvm_slots;
+ mod private_vector_word;
+@@ -47,2 +48,4 @@
+ pub(crate) fn lower_air_text(san_ll: &str) -> std::borrow::Cow<'_, str> {
++    let explicit = explicit_llvm_slots(san_ll);
++    let san_ll = explicit.as_deref().unwrap_or(san_ll);
+     // first: older toolchains write a constexpr sampler as an integer in the call, which reflection and the sampler pass
+@@ -115,2 +118,3 @@
+ pub(crate) fn lower_air_text_owned(san_ll: String) -> String {
++    let san_ll = explicit_llvm_slots(&san_ll).unwrap_or(san_ll);
+     let san_ll = match sampler_table::lower_global_sampler_tables(&san_ll) {
+--- a/translator/translator/src/native/parse.rs
++++ b/translator/translator/src/native/parse.rs
+@@ -53,2 +53,53 @@
+
++// Older LLVM printers omit argument slots and print numeric block labels as comments.
++// Make both explicit before folding or inlining can change the implicit numbering.
++pub(crate) fn explicit_llvm_slots(text: &str) -> Option<String> {
++    use std::fmt::Write;
++    let mut out = String::new();
++    let mut copied = 0;
++    let mut offset = 0;
++    for line in text.split_inclusive('\n') {
++        let start = offset;
++        offset += line.len();
++        if let Some((id, rest)) = line.strip_prefix("; <label>:").and_then(|s| s.split_once(':')) {
++            if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
++                && (rest.trim().is_empty() || rest.trim_start().starts_with(';'))
++            {
++                out.push_str(&text[copied..start]);
++                copied = start + "; <label>:".len();
++            }
++            continue;
++        }
++        if !line.starts_with("define ") {
++            continue;
++        }
++        let (_, open) = parse_global_symbol_with_params(line, line.find('@')?, "define").ok()?;
++        let close = matching_paren(line, open)?;
++        let mut slot = 0usize;
++        let mut pos = start + open + 1;
++        for arg in split_top_level(&line[open + 1..close], ',') {
++            if arg.is_empty() || arg == "..." {
++                continue;
++            }
++            pos += text[pos..].find(arg)? + arg.len();
++            let tokens = split_top_level_whitespace(arg);
++            if let Some(name) = tokens.last().filter(|t| tokens.len() > 1 && t.starts_with('%')) {
++                if let Ok(n) = name[1..].parse::<usize>() {
++                    slot = slot.max(n.checked_add(1)?);
++                }
++            } else {
++                out.push_str(&text[copied..pos]);
++                write!(out, " %{slot}").ok()?;
++                copied = pos;
++                slot = slot.checked_add(1)?;
++            }
++        }
++    }
++    if copied == 0 {
++        return None;
++    }
++    out.push_str(&text[copied..]);
++    Some(out)
++}
++
+ pub(super) fn parse_function_header(head: &str) -> Result<LlFunction, String> {
+--- a/translator/translator/src/native/tests/control_flow.rs
++++ b/translator/translator/src/native/tests/control_flow.rs
+@@ -979,2 +979,18 @@
+ #[test]
++fn native_implicit_arguments_and_comment_labels_share_numeric_slots() {
++    let ll = r#"
++define i32 @main(i32, i32 %named, i32 %4, i32) {
++  br label %7
++; <label>:7:                                     ; preds = %6
++  %8 = phi i32 [ %5, %6 ]
++  %9 = add i32 %0, %8
++  ret i32 %9
++}
++"#;
++    let explicit = ll.replace("i32, i32 %named", "i32 %0, i32 %named")
++        .replace("%4, i32)", "%4, i32 %5)").replace("; <label>:7:", "7:");
++    assert_eq!(emit_vulkan_spirv(ll).unwrap(), emit_vulkan_spirv(&explicit).unwrap());
++}
++
++#[test]
+ fn native_loop_continue_branch_does_not_reuse_entry_branch_merge() {
