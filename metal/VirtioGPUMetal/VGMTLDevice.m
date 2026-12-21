@@ -534,6 +534,14 @@ static void vg_stitch_log(MTLStitchedLibraryDescriptor *d, const char *stage) {
         vglog("%s: Apple's linker failed: %s", sel_getName(s), error && *error ? (*error).localizedDescription.UTF8String : "?");
         return nil;
     }
+    // On Sonoma the SPI calls back through newLibraryWithCIFilters: on this device.
+    // That call already translated the library. Only Apple's object has libraryDataContents.
+    if ([lib respondsToSelector:@selector(vgSelf)]) {
+        if (error) {
+            *error = nil;
+        }
+        return lib;
+    }
     return [self vgBridge:lib what:sel_getName(s) error:error];
 }
 - (id)newLibraryWithCIFilters:(id)fns imageFilterFunctionInfo:(const void *)info error:(NSError **)error {
