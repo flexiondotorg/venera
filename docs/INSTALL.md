@@ -315,7 +315,7 @@ until the device is gone (`--remove-vm` on the host, start the VM again, run the
 ### Which processes use the driver
 
 WindowServer (the desktop), every app (a process running from an `.app` bundle, an app extension (`.appex`, such as the
-Memoji editor), and the graphics process WebKit starts for Safari and other web views), and the background services that draw for the screen: `iconservicesagent`
+Memoji editor), WebKit's GPU process and, through macOS 13, `com.apple.WebKit.WebContent`), and the background services that draw for the screen: `iconservicesagent`
 (every icon Finder, the Dock and open panels show), `CursorUIViewService`, `avconferenced` (video calls) and
 `mediaanalysisd` (the photo library's analysis), and the login window's `loginwindow` and `SecurityAgent` (since
 0.1.10: they draw the login screen's user pictures and background). Other daemons don't. Each process on the driver
@@ -331,8 +331,9 @@ draws wrong usually shows up there, and that list is the report that helps.
 
 ### Why the system volume, and the watcher
 
-Safari's graphics process is sandboxed: it may only load code from the sealed system volume, so WebGL (and Safari's
-GPU-drawn canvas and page effects) can use the driver only when a copy is in `/System/Library/Extensions`. Writing
+On Ventura 13.7.8, Safari 16.6 creates WebGL contexts in WebContent. It can load the driver from
+`/Library/GPUBundles` without changing the system volume. On Tahoe 26.7.4, Safari's GPU process cannot
+map the driver executable there. WebGL needs a copy in `/System/Library/Extensions`. Writing
 there needs SIP's authenticated root off (csr bit `0x800`; `--set-security` sets `0xA03`, which includes it), and a
 new system snapshot, as OpenCore Legacy Patcher does for its root patches.
 

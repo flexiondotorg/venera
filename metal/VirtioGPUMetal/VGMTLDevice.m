@@ -7,7 +7,7 @@
 //
 // Who gets a device: WindowServer only when the accelerator says so (VirtioGPUWindowServer = true, published by the
 // kext's own arm at vgpuaccel=4, never by the late arm) and the list has no "-WindowServer" line; every app (a process
-// running from an .app bundle, and WebKit's GPU process) by default since 5d; the background services that draw for the
+// running from an .app bundle, and WebKit's rendering processes) by default since 5d; the background services that draw for the
 // screen (kServices) since 0.1.2; other daemons only when listed.
 // /Library/GPUBundles/VirtioGPUMetal-allow.txt: one process name per line, `*` = all, `-name` = never, `apps-off` = no
 // apps by default, `services-off` = none of kServices; mtlprobe is always allowed; VGMTL_ENABLE=1 in the environment
@@ -220,6 +220,10 @@ static BOOL vg_process_allowed(mach_port_t port) {
         return NO;
     }
     if (!strncmp(me, "com.apple.WebKit.GPU", 20)) {
+        return YES;
+    }
+    // Safari 16.6 creates its WebGL contexts in WebContent, even with a separate GPU process for Canvas.
+    if (!strcmp(me, "com.apple.WebKit.WebContent") && NSProcessInfo.processInfo.operatingSystemVersion.majorVersion <= 13) {
         return YES;
     }
     for (size_t i = 0; i < sizeof(kServices) / sizeof(kServices[0]); i++) {
