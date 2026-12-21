@@ -20,7 +20,8 @@
 // IOFramebuffer's class name names a GPU vendor it knows: "Intel", "AMD", "NVDA" or "AppleParavirt"
 // (GetGPUVendorForFramebufferService; any other name makes the vendor mask 0 and UseIOPresentment() false). So at
 // vgpuaccel>=4 the framebuffer is VirtioGPUFramebufferAppleParavirt, the same class under a name with Apple's
-// paravirtual GPU's vendor (the closest thing: a VM's GPU with a display pipe and no mux). Below 4, or with
+// paravirtual GPU's vendor (the closest thing: a VM's GPU with a display pipe and no mux). Catalina predates
+// AppleParavirt, so its build uses the AMD class name for IOPresentment. Below 4, or with
 // -vgpunovendor, it is plain VirtioGPUFramebuffer and the software desktop is untouched.
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -151,8 +152,13 @@ OSDefineMetaClassAndStructors(VirtioGPUFramebuffer, IOFramebuffer)
 
 // Matched first (higher IOProbeScore); declines unless the accelerator will arm WindowServer, and the plain class
 // matches instead.
+#ifdef VGPU_CATALINA
+class VirtioGPUFramebufferAMD : public VirtioGPUFramebuffer {
+    OSDeclareDefaultStructors(VirtioGPUFramebufferAMD)
+#else
 class VirtioGPUFramebufferAppleParavirt : public VirtioGPUFramebuffer {
     OSDeclareDefaultStructors(VirtioGPUFramebufferAppleParavirt)
+#endif
 
 public:
     IOService *probe(IOService *provider, SInt32 *score) override {
@@ -167,7 +173,11 @@ public:
     }
 };
 
+#ifdef VGPU_CATALINA
+OSDefineMetaClassAndStructors(VirtioGPUFramebufferAMD, VirtioGPUFramebuffer)
+#else
 OSDefineMetaClassAndStructors(VirtioGPUFramebufferAppleParavirt, VirtioGPUFramebuffer)
+#endif
 
 void VirtioGPUFramebuffer::log(const char *fmt, ...) {
     char line[200];

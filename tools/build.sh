@@ -30,6 +30,11 @@ for NAME in VirtioGPU VirtioGPUFramebuffer VirtioGPUAccel VeneraVideo VeneraCons
   OUT=build/$NAME.kext
   OBJ=build/obj/$NAME
   mkdir -p $OBJ "$OUT/Contents/MacOS"
+  cp $SRC/Info.plist "$OUT/Contents/Info.plist"
+  if [[ $NAME == VirtioGPUFramebuffer && ${MACOS_MIN:-} == 10.15 ]]; then
+    EXTRA+=(-DVGPU_CATALINA)
+    /usr/libexec/PlistBuddy -c 'Set :IOKitPersonalities:VirtioGPUFramebufferAppleParavirt:IOClass VirtioGPUFramebufferAMD' "$OUT/Contents/Info.plist"
+  fi
   if [[ $NAME == VirtioGPUAccel && ${MACOS_MIN:-} == 10.15 ]]; then
     python3 tools/catalina-fwd.py < vendor/nullmoth/accel/vg_tahoe_fwd.h > "$OBJ/vg_tahoe_fwd.h"
     EXTRA=(-DNM_ERA=1015 -I"$OBJ" "${EXTRA[@]}")
@@ -45,7 +50,6 @@ for NAME in VirtioGPU VirtioGPUFramebuffer VirtioGPUAccel VeneraVideo VeneraCons
   xcrun clang++ -arch x86_64 -mmacosx-version-min=${MACOS_MIN:-26.0} -isysroot "$SDK" -nostdlib \
     -Xlinker -kext -Xlinker -no_data_const -lkmod -lkmodc++ -lcc_kext $OBJ/*.o \
     -o "$OUT/Contents/MacOS/$NAME" 2> >(grep -v "was built for newer" >&2)
-  cp $SRC/Info.plist "$OUT/Contents/Info.plist"
   plutil -lint "$OUT/Contents/Info.plist" >/dev/null
   codesign -s - --force "$OUT" 2>/dev/null || true
   file "$OUT/Contents/MacOS/$NAME"
