@@ -574,6 +574,39 @@ void vg_staging_put(vg_buffer *b) {
 
 // ---- deferred work (5c) --------------------------------------------------------------------------------------------
 
+// Metadata only. Never call vg_vkbuffer here: it can refresh a no-copy buffer.
+BOOL vg_tint_record(void) {
+    static _Atomic unsigned records;
+    if (records >= 1025 || strcmp(getprogname(), "iconservicesagent") || !vg_synclog()) {
+        return NO;
+    }
+    unsigned n = records++;
+    if (n == 1024) {
+        vglog("tintbuf limit");
+    }
+    return n < 1024;
+}
+
+void vg_tint_buffer(VGMTLTexture *tex, VGMTLCommandBuffer *cmd, const char *op, void *source, NSUInteger offset) {
+    if (!tex) {
+        return;
+    }
+    VGMTLTexture *root = tex->_parent ?: tex;
+    if (!root->_srcBuffer || root->_width != 48 || root->_height != 48 ||
+        ![root->_srcBuffer isKindOfClass:[VGMTLBuffer class]] || !vg_tint_record()) {
+        return;
+    }
+    VGMTLBuffer *b = root->_srcBuffer;
+    b->_tintBacking = YES;
+    if (cmd) {
+        cmd->_tintBuffer = YES;
+    }
+    vglog("tintbuf %s cb%p vkcb%p tex%p root%p img%p pf%lu buf%p vkbuf%p off%lu stride%lu len%lu src%p srcOff%lu",
+          op, cmd, cmd ? cmd->_cb : VK_NULL_HANDLE, tex, root, root->_image, (unsigned long)tex->_pixelFormat,
+          b, b->_b.buffer, (unsigned long)root->_srcOffset, (unsigned long)root->_srcBpr, (unsigned long)b->_length,
+          source, (unsigned long)offset);
+}
+
 typedef struct {
     int kind;   // 0 init, 1 copy, 2 image -> staging -> image (round 23)
     VkImage image;
@@ -852,7 +885,20 @@ VkResult vg_submit(VkCommandPool pool, const VkCommandBuffer *cbs, uint32_t coun
     if (r != VK_SUCCESS && nops) {
         vg_pending_restore(ops, nops);   // for the next submit; nothing of it ran
     }
+    static uint64_t sequence;
+    uint64_t serial = ++sequence;   // queue order, not encoder order
     pthread_mutex_unlock(&gSubmitLock);
+    if (r == VK_SUCCESS && nops && !strcmp(getprogname(), "iconservicesagent") && vg_synclog()) {
+        for (size_t i = 0; i < nops; i++) {
+            const vg_pending_op *op = &ops[i];
+            if (op->kind == 1 && op->copy.imageExtent.width == 48 && op->copy.imageExtent.height == 48 &&
+                !op->copy.imageSubresource.mipLevel && vg_tint_record()) {
+                vglog("tintbuf queued %llu.%zu pre%p before%p img%p src%p off%llu staged%d",
+                      (unsigned long long)serial, i, pcb, count ? cbs[0] : VK_NULL_HANDLE, op->image, op->src,
+                      (unsigned long long)op->copy.bufferOffset, !!op->staging.buffer);
+            }
+        }
+    }
     free(ops);
     if (r != VK_SUCCESS) {
         if (nops) {
@@ -942,6 +988,9 @@ BOOL vg_surface_full_write(VGMTLTexture *t, NSUInteger x, NSUInteger y, NSUInteg
 - (void)didModifyData { }   // IOSurface contents are pulled by seed anyway
 - (id<MTLDevice>)device { return _dev; }
 - (void)dealloc {
+    if (_srcBuffer && _width == 48 && _height == 48 && vg_tint_record()) {
+        vglog("tintbuf release root%p img%p buf%p off%lu", self, _image, _srcBuffer, (unsigned long)_srcOffset);
+    }
     if (_twin.buffer) {
         vg_twin_forget(self);
     }
@@ -1060,6 +1109,9 @@ BOOL vg_surface_full_write(VGMTLTexture *t, NSUInteger x, NSUInteger y, NSUInteg
             c.imageExtent.width, c.imageExtent.height, (unsigned long)level, c.bufferRowLength, (unsigned long)size);
     if (toImage) {
         // An upload: the bytes are in staging now (replaceRegion's contract), the GPU copy waits for the next submit.
+        if (!level) {
+            vg_tint_buffer(self, nil, "replace", staging.buffer, 0);
+        }
         vg_pending_copy(staging.buffer, image, &c, &staging);
         vg_perf(VG_PERF_UPLOAD, size, 0);
         return YES;
@@ -1701,6 +1753,7 @@ BOOL vg_surface_pull(VGMTLTexture *t) {
         VkBufferImageCopy c = {t->_srcOffset, (uint32_t)(t->_srcBpr / bf->bytes), (uint32_t)t->_height,
                                {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0},
                                {(uint32_t)t->_width, (uint32_t)t->_height, 1}};
+        vg_tint_buffer(t, nil, "refresh", buf, t->_srcOffset);
         vg_pending_copy(buf, t->_image, &c, NULL);   // ahead of the next submit (the one that reads it)
         return YES;
     }
@@ -1953,6 +2006,7 @@ id<MTLTexture> vg_new_buffer_texture(id<MTLBuffer> buffer, MTLTextureDescriptor 
         t->_srcBuffer = buffer;
         t->_srcOffset = offset;
         t->_srcBpr = bpr;
+        vg_tint_buffer(t, nil, "create", NULL, 0);
     }
     return t;
 }

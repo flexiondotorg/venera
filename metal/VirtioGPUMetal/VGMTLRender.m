@@ -2424,6 +2424,7 @@ static int vg_dbg_next_read(void) { return gDbgReads + 1; }
         for (uint32_t i = 0; i < _ncolor; i++) {
             if (_colorTex[i] && _colorInfo[i].storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) {
                 vg_cmd_wrote_rect(_owner, _colorTex[i], _drawn[0], _drawn[1], _drawn[2], _drawn[3]);
+                vg_tint_buffer(_colorTex[i], _owner, "render", NULL, 0);
             }
         }
     }
@@ -2682,6 +2683,9 @@ static VkAttachmentStoreOp vg_store(MTLStoreAction a) {
         MTLRenderPassColorAttachmentDescriptor *c = d.colorAttachments[i];
         if (c.texture && c.storeAction != MTLStoreActionDontCare) {
             BOOL all = c.loadAction == MTLLoadActionClear;
+            if (all) {
+                vg_tint_buffer((VGMTLTexture *)c.texture, self, "clear", NULL, 0);
+            }
             vg_cmd_wrote_rect(self, (VGMTLTexture *)c.texture, 0, 0, all ? (int32_t)w : 0, all ? (int32_t)h : 0);
         }
     }

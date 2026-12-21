@@ -19,6 +19,7 @@ enum {
     vg_buffer _b;
     NSUInteger _length;
     MTLResourceOptions _options;
+    _Atomic BOOL _tintBacking;
     id<MTLDevice> _dev;
     // newBufferWithBytesNoCopy: the caller's memory; copied into _b each time the buffer is bound (Venus can't map
     // guest memory under a VkBuffer), so CPU writes made before encoding reach the GPU. GPU writes don't come back.
@@ -212,6 +213,7 @@ BOOL vg_spirv_has_push_constants(NSData *spv);   // DescriptorSet 0 -> newSet (N
     uint32_t _nfeedback;
     unsigned _tintStep;
     VkImage _tintPrevious;
+    _Atomic BOOL _tintBuffer;
     unsigned _setMemoNext;
     int _npools;
     uint32_t _setsInPool;
@@ -244,6 +246,9 @@ BOOL vg_spirv_has_push_constants(NSData *spv);   // DescriptorSet 0 -> newSet (N
 - (BOOL)upload:(const void *)bytes length:(NSUInteger)len buffer:(VkBuffer *)buf offset:(VkDeviceSize *)off;
 - (BOOL)scratch:(NSUInteger)len buffer:(VkBuffer *)buf offset:(VkDeviceSize *)off;   // like upload, nothing written
 @end
+
+void vg_tint_buffer(VGMTLTexture *tex, VGMTLCommandBuffer *cmd, const char *op, void *source, NSUInteger offset);
+BOOL vg_tint_record(void);
 
 @interface VGEncoder : NSObject {
 @public
