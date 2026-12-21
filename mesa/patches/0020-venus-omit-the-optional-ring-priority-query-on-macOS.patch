@@ -1,0 +1,31 @@
+From: Martin Wimpress <code@wimpress.io>
+Date: Mon, 21 Dec 2026 22:35:37 +0000
+Subject: [PATCH] venus: omit the optional ring priority query on macOS
+
+On Catalina, WebContent terminates at getpriority during instance
+creation. The primary ring never uses that result. Use the default
+renderer priority on macOS for all rings, including thread-local
+rings, as when the optional priority hint is unavailable.
+
+Refs: WW-1045
+---
+diff --git a/src/virtio/vulkan/vn_ring.c b/src/virtio/vulkan/vn_ring.c
+--- a/src/virtio/vulkan/vn_ring.c
++++ b/src/virtio/vulkan/vn_ring.c
+@@ -440,11 +440,16 @@
+     * VK_MESA_VENUS_PROTOCOL_SPEC_VERSION >= 2  */
+    int prio = 0;
+    bool ring_priority = false;
++#if DETECT_OS_APPLE
++   /* Some macOS clients cannot query process priority. */
++   (void)is_tls_ring;
++#else
+    if (instance->renderer->info.vk_mesa_venus_protocol_spec_version >= 2) {
+       errno = 0;
+       prio = getpriority(PRIO_PROCESS, 0);
+       ring_priority = is_tls_ring && !(prio == -1 && errno);
+    }
++#endif
+    const struct VkRingPriorityInfoMESA priority_info = {
+       .sType = VK_STRUCTURE_TYPE_RING_PRIORITY_INFO_MESA,
+       .priority = prio,
