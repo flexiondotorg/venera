@@ -348,7 +348,7 @@ static void vg_sub_push(uint32_t cls, vg_slot s) {
 }
 
 // A slot of class cls (2^(cls+kVgSubMin) bytes); NO when no chunk could be had.
-static BOOL vg_sub_get(uint32_t cls, vg_slot *out) {
+static BOOL vg_sub_get(uint32_t cls, vg_slot *out, vg_chunk *chunk) {
     pthread_mutex_lock(&gSubLock);
     if (!gNFree[cls]) {
         // a chunk's buffers all have addresses or none do (gVk.bufferAddresses is decided once, at init)
@@ -378,6 +378,8 @@ static BOOL vg_sub_get(uint32_t cls, vg_slot *out) {
         }
     }
     *out = gFree[cls][--gNFree[cls]];
+    // The chunks live for the process, but another allocation can move their table.
+    *chunk = gChunks[out->chunk];
     pthread_mutex_unlock(&gSubLock);
     return YES;
 }
@@ -412,11 +414,12 @@ int vg_buffer_create(VkDeviceSize size, vg_buffer *out) {
             cls++;
         }
         vg_slot s;
-        if (vg_sub_get(cls, &s)) {
-            r = gVk.vkBindBufferMemory(gVk.device, out->buffer, gChunks[s.chunk].memory, s.off);
+        vg_chunk chunk;
+        if (vg_sub_get(cls, &s, &chunk)) {
+            r = gVk.vkBindBufferMemory(gVk.device, out->buffer, chunk.memory, s.off);
             if (r == VK_SUCCESS) {
-                out->memory = gChunks[s.chunk].memory;
-                out->map = gChunks[s.chunk].map + s.off;
+                out->memory = chunk.memory;
+                out->map = chunk.map + s.off;
                 out->size = size;
                 out->subChunk = s.chunk + 1;
                 out->subClass = cls;
