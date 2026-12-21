@@ -59,8 +59,8 @@ static const vg_format kFormats[] = {
 // A view's component mapping (5d): Metal's swizzle picks from what the format reads as (A8: 0, 0, 0, r). Identity
 // (no swizzle, or a format of its own) stays VK_COMPONENT_SWIZZLE_IDENTITY: attachments and storage views need that.
 static BOOL vg_swz_identity(MTLTextureSwizzleChannels s) {
-    return (s.red == MTLTextureSwizzleRed || s.red == 0) && (s.green == MTLTextureSwizzleGreen || s.green == 0) &&
-           (s.blue == MTLTextureSwizzleBlue || s.blue == 0) && (s.alpha == MTLTextureSwizzleAlpha || s.alpha == 0);
+    return s.red == MTLTextureSwizzleRed && s.green == MTLTextureSwizzleGreen &&
+           s.blue == MTLTextureSwizzleBlue && s.alpha == MTLTextureSwizzleAlpha;
 }
 static VkComponentMapping vg_components(MTLPixelFormat pf, MTLTextureSwizzleChannels s) {
     const BOOL a8 = pf == MTLPixelFormatA8Unorm;
@@ -72,12 +72,7 @@ static VkComponentMapping vg_components(MTLPixelFormat pf, MTLTextureSwizzleChan
                                         a8 ? VK_COMPONENT_SWIZZLE_ZERO : VK_COMPONENT_SWIZZLE_G,
                                         a8 ? VK_COMPONENT_SWIZZLE_ZERO : VK_COMPONENT_SWIZZLE_B,
                                         a8 ? VK_COMPONENT_SWIZZLE_R : VK_COMPONENT_SWIZZLE_A};
-    MTLTextureSwizzle ch[4] = {s.red ?: MTLTextureSwizzleRed, s.green ?: MTLTextureSwizzleGreen,
-                               s.blue ?: MTLTextureSwizzleBlue, s.alpha ?: MTLTextureSwizzleAlpha};
-    // all zero (never set) means identity; a real Zero swizzle on every channel isn't meaningful
-    if (!s.red && !s.green && !s.blue && !s.alpha) {
-        ch[0] = MTLTextureSwizzleRed, ch[1] = MTLTextureSwizzleGreen, ch[2] = MTLTextureSwizzleBlue, ch[3] = MTLTextureSwizzleAlpha;
-    }
+    const MTLTextureSwizzle ch[4] = {s.red, s.green, s.blue, s.alpha};
     VkComponentSwizzle out[4];
     for (int i = 0; i < 4; i++) {
         switch (ch[i]) {
@@ -109,10 +104,7 @@ static BOOL vg_surface_is_la(IOSurfaceRef s) {
 static VkComponentMapping vg_components_la(MTLTextureSwizzleChannels s) {
     const VkComponentSwizzle base[4] = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R,
                                         VK_COMPONENT_SWIZZLE_G};
-    MTLTextureSwizzle ch[4] = {MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha};
-    if (s.red || s.green || s.blue || s.alpha) {
-        ch[0] = s.red, ch[1] = s.green, ch[2] = s.blue, ch[3] = s.alpha;
-    }
+    const MTLTextureSwizzle ch[4] = {s.red, s.green, s.blue, s.alpha};
     VkComponentSwizzle out[4];
     for (int i = 0; i < 4; i++) {
         switch (ch[i]) {
@@ -1006,10 +998,6 @@ BOOL vg_surface_full_write(VGMTLTexture *t, NSUInteger x, NSUInteger y, NSUInteg
 - (NSUInteger)heapOffset { return vg_heap_offset_of(self); }
 - (MTLResourceID)gpuResourceID { return (MTLResourceID){0}; }
 - (MTLTextureSwizzleChannels)swizzle {
-    if (!_swz.red && !_swz.green && !_swz.blue && !_swz.alpha) {
-        return MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue,
-                                             MTLTextureSwizzleAlpha);
-    }
     return _swz;
 }
 - (uint32_t)swizzleKey {   // 5d: Apple's GL renderer
@@ -1574,7 +1562,9 @@ id<MTLDepthStencilState> vg_new_depth_stencil(id<MTLDevice> device, MTLDepthSten
 // A view of another texture: same VkImage, its own VkImageView (format, type, levels, slices). Core Animation makes
 // them in its compute passes (calculate_average_luma) and blur chains.
 id<MTLTexture> vg_texture_view(VGMTLTexture *p, MTLPixelFormat pf, MTLTextureType type, NSRange levels, NSRange slices) {
-    return vg_texture_view_swz(p, pf, type, levels, slices, (MTLTextureSwizzleChannels){0, 0, 0, 0});
+    MTLTextureSwizzleChannels identity = MTLTextureSwizzleChannelsMake(
+        MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha);
+    return vg_texture_view_swz(p, pf, type, levels, slices, identity);
 }
 id<MTLTexture> vg_texture_view_swz(VGMTLTexture *p, MTLPixelFormat pf, MTLTextureType type, NSRange levels, NSRange slices,
                                    MTLTextureSwizzleChannels swz) {
@@ -2168,7 +2158,8 @@ id<MTLTexture> vg_new_surface_texture(id<MTLDevice> device, MTLTextureDescriptor
     if (root && root->_surface && IOSurfaceGetID(root->_surface) == IOSurfaceGetID(surface)) {
         vg_root_keep(key, root);
         pthread_mutex_unlock(&rootsLock);
-        id<MTLTexture> v = vg_texture_view(root, d.pixelFormat, MTLTextureType2D, NSMakeRange(0, 1), NSMakeRange(0, 1));
+        id<MTLTexture> v = vg_texture_view_swz(root, d.pixelFormat, MTLTextureType2D, NSMakeRange(0, 1),
+                                             NSMakeRange(0, 1), d.swizzle);
         if (v) {
             ((VGMTLTexture *)v)->_usage = d.usage;
             vg_surface_pull(root);   // what the surface holds now, if someone else changed it

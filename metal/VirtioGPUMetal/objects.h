@@ -47,7 +47,7 @@ id<MTLBuffer> vg_new_buffer_nocopy(id<MTLDevice> device, void *pointer, NSUInteg
     MTLTextureType _type;
     NSUInteger _width, _height, _depth, _mips, _layers;
     NSUInteger _samples;   // multisample images (5d); 0 or 1 = one sample
-    MTLTextureSwizzleChannels _swz;   // the descriptor's (or view's) channel swizzle (5d); all zero = identity
+    MTLTextureSwizzleChannels _swz;   // The descriptor or view specifies each channel, including constant zero.
     MTLTextureUsage _usage;
     MTLStorageMode _storage;
     id<MTLDevice> _dev;
