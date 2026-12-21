@@ -559,6 +559,7 @@ VkDescriptorSet vg_write_set(VGMTLCommandBuffer *cmd, VkDescriptorSetLayout dsl,
 @public
     NSString *_ll;
     NSDictionary<NSNumber *, NSData *> *_fc;
+    NSDictionary *_reflection;
     NSString *_name;
     BOOL _dynamic;          // ThreadsDynamic: the 48-byte region block at _pushOffset; otherwise Workgroups
     uint32_t _pushOffset;
@@ -627,7 +628,7 @@ VkDescriptorSet vg_write_set(VGMTLCommandBuffer *cmd, VkDescriptorSetLayout dsl,
         }
         for (int i = 0; i < v->nbindings; i++) {
             if (v->bindings[i].type == VK_DESCRIPTOR_TYPE_SAMPLER) {   // constexpr samplers, from the (cached) reflection
-                vg_apply_static_samplers(vg_reflect(_ll, "kernel", _fc, &(NSString *__autoreleasing){nil}), v->bindings, v->nbindings);
+                vg_apply_static_samplers(_reflection, v->bindings, v->nbindings);
                 break;
             }
         }
@@ -766,6 +767,7 @@ id<MTLComputePipelineState> vg_new_compute_pipeline_sd(id<MTLDevice> device, id<
         p->_name = function.name;
         p->_ll = [(NSObject *)function vgLL];
         p->_fc = [(NSObject *)function vgFC];
+        p->_reflection = refl;
         p->_variants = [NSMutableDictionary dictionary];
         p->_lock = [NSObject new];
         id kd = refl[@"kernel_dispatch"];
