@@ -877,14 +877,19 @@ BOOL vg_one_shot(void (^record)(VkCommandBuffer cb)) {
     vgtrace("one-shot: submit");
     VkFence fence = VK_NULL_HANDLE;
     VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    gVk.vkCreateFence(gVk.device, &fci, NULL, &fence);
+    r = gVk.vkCreateFence(gVk.device, &fci, NULL, &fence);
     VkCommandBuffer pendingCb = VK_NULL_HANDLE;
     NSMutableData *owned = nil;
-    r = vg_submit(pool, &cb, 1, fence, &pendingCb, &owned);
     if (r == VK_SUCCESS) {
-        gVk.vkWaitForFences(gVk.device, 1, &fence, VK_TRUE, UINT64_MAX);
+        r = vg_submit(pool, &cb, 1, fence, &pendingCb, &owned);
+        if (r == VK_SUCCESS) {
+            // If Venus cannot allocate a status reply, work can still be in flight. Keep the staging alive.
+            do {
+                r = gVk.vkWaitForFences(gVk.device, 1, &fence, VK_TRUE, UINT64_MAX);
+            } while (r != VK_SUCCESS && r != VK_ERROR_DEVICE_LOST);
+        }
+        gVk.vkDestroyFence(gVk.device, fence, NULL);
     }
-    gVk.vkDestroyFence(gVk.device, fence, NULL);
     vgtrace("one-shot: done (%d)", r);
     gVk.vkFreeCommandBuffers(gVk.device, pool, 1, &cb);
     if (pendingCb) {
