@@ -108,11 +108,17 @@ static NSError *vg_gl_error(NSString *what) {
     return [NSError errorWithDomain:@"VirtioGPUMetal" code:1 userInfo:@{NSLocalizedDescriptionKey : what}];
 }
 
+// Sonoma exposes the GL IR as NSMutableData through bitcodeData.
+static SEL vg_gl_bitcode_selector(id f) {
+    SEL internal = sel_registerName("bitcodeDataInternal");
+    return [f respondsToSelector:internal] ? internal : sel_registerName("bitcodeData");
+}
+
 BOOL vg_gl_is_apple_gl_function(id f) {
     if (!f || [f respondsToSelector:@selector(vgLL)]) {
         return NO;
     }
-    SEL bt = sel_registerName("bitcodeType"), bd = sel_registerName("bitcodeDataInternal");
+    SEL bt = sel_registerName("bitcodeType"), bd = vg_gl_bitcode_selector(f);
     if (![f respondsToSelector:bt] || ![f respondsToSelector:bd]) {
         return NO;
     }
@@ -124,7 +130,7 @@ static id<MTLFunction> vg_gl_function(id<MTLDevice> device, id f, NSError **err)
     if (!vg_gl_is_apple_gl_function(f)) {
         return f;
     }
-    NSData *ir = [NSData dataWithData:(NSData *)((id(*)(id, SEL))objc_msgSend)(f, sel_registerName("bitcodeDataInternal"))];
+    NSData *ir = [NSData dataWithData:(NSData *)((id(*)(id, SEL))objc_msgSend)(f, vg_gl_bitcode_selector(f))];
     id pdo = [f respondsToSelector:sel_registerName("pluginData")] ? ((id(*)(id, SEL))objc_msgSend)(f, sel_registerName("pluginData"))
                                                                   : nil;
     NSData *pd = [pdo isKindOfClass:[NSData class]] ? pdo : nil;
