@@ -45,6 +45,28 @@ uint32_t vg_memory_res_id(VkDeviceMemory memory) {
     return gResIdOf && memory ? gResIdOf(gVk.device, memory) : 0;
 }
 
+// HOST_CACHED describes the host allocation, not the guest's PCI mapping. On Tahoe
+// that mapping reads at 6 MiB/s on RADV, versus 257 MiB/s for write-combined
+// memory. Prefer ordinary coherent, non-cached types when the buffer allows one.
+static uint32_t vg_host_memory_type(uint32_t bits) {
+    const VkMemoryPropertyFlags required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const VkMemoryPropertyFlags allowed = required | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    uint32_t cached = UINT32_MAX;
+    for (uint32_t t = 0; t < gVk.memory.memoryTypeCount; t++) {
+        VkMemoryPropertyFlags f = gVk.memory.memoryTypes[t].propertyFlags;
+        if (!(bits & (1u << t)) || (f & required) != required || (f & ~allowed)) {
+            continue;
+        }
+        if (!(f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) {
+            return t;
+        }
+        if (cached == UINT32_MAX) {
+            cached = t;
+        }
+    }
+    return cached;
+}
+
 static int vg_vulkan_init_locked(void) {
     // Venus polls either way: with feedback it reads a shared slot, and without it each status probe goes to the
     // host. Without feedback was faster in the original loaded mtllat comparison. An explicit VN_PERF wins.
@@ -145,24 +167,12 @@ static int vg_vulkan_init_locked(void) {
         vglog("vulkan: no graphics+compute queue family");
         return -1;
     }
-    VkPhysicalDeviceMemoryProperties mp;
-    gVk.vkGetPhysicalDeviceMemoryProperties(gVk.physical, &mp);
-    gVk.hostMemoryType = UINT32_MAX;
-    const VkMemoryPropertyFlags hv = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    for (int pass = 0; pass < 2 && gVk.hostMemoryType == UINT32_MAX; pass++) {
-        for (uint32_t t = 0; t < mp.memoryTypeCount; t++) {
-            VkMemoryPropertyFlags f = mp.memoryTypes[t].propertyFlags;
-            if ((f & hv) == hv && (pass || (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT))) {
-                gVk.hostMemoryType = t;
-                break;
-            }
-        }
-    }
+    gVk.vkGetPhysicalDeviceMemoryProperties(gVk.physical, &gVk.memory);
+    gVk.hostMemoryType = vg_host_memory_type(UINT32_MAX);
     if (gVk.hostMemoryType == UINT32_MAX) {
         vglog("vulkan: no host-visible coherent memory type");
         return -1;
     }
-    gVk.memory = mp;
     // Translated shaders declare what they use (descriptor indexing, formatless storage images, 8/16-bit types,
     // the memory model...), and Vulkan needs each feature enabled: turn on everything the device has, except
     // robustBufferAccess (bounds checks on every access, which Metal doesn't promise).
@@ -408,9 +418,14 @@ int vg_buffer_create(VkDeviceSize size, vg_buffer *out) {
             pthread_mutex_unlock(&gSubLock);
         }
     }
+    uint32_t type = vg_host_memory_type(req.memoryTypeBits);
+    if (type == UINT32_MAX) {
+        vglog("buffer: no coherent host memory in mask 0x%x", req.memoryTypeBits);
+        vg_buffer_destroy(out);
+        return -1;
+    }
     VkMemoryAllocateFlagsInfo fi = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, NULL, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
-    VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, gVk.bufferAddresses ? &fi : NULL, req.size,
-                                gVk.hostMemoryType};
+    VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, gVk.bufferAddresses ? &fi : NULL, req.size, type};
     r = gVk.vkAllocateMemory(gVk.device, &mai, NULL, &out->memory);
     if (r == VK_SUCCESS) {
         r = gVk.vkBindBufferMemory(gVk.device, out->buffer, out->memory, 0);

@@ -81,7 +81,7 @@ struct vg_vulkan {
     VkQueue queue;
     VkPhysicalDeviceProperties props;
     uint32_t queueFamily;
-    uint32_t hostMemoryType;   // host-visible + coherent (cached when there is one): every buffer for now
+    uint32_t hostMemoryType;   // preferred host-visible coherent type for pooled buffers
     VkPhysicalDeviceMemoryProperties memory;
     BOOL formatlessStorage;    // shaderStorageImageRead/WriteWithoutFormat: typeless storage textures
     BOOL calibrated;           // VK_EXT_calibrated_timestamps enabled
