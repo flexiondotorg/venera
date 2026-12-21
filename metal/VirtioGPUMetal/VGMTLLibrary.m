@@ -346,8 +346,10 @@ static NSString *vg_disk_key(const char *kind, NSString *ll, const char *stage, 
     });
     CC_SHA256_CTX c;
     CC_SHA256_Init(&c);
-    CC_SHA256_Update(&c, tool, (CC_LONG)strlen(tool));
-    CC_SHA256_Update(&c, kind, (CC_LONG)strlen(kind) + 1);
+    if (kind) {   // a warm-up trigger identifies the input, independent of the translator build
+        CC_SHA256_Update(&c, tool, (CC_LONG)strlen(tool));
+        CC_SHA256_Update(&c, kind, (CC_LONG)strlen(kind) + 1);
+    }
     CC_SHA256_Update(&c, stage, (CC_LONG)strlen(stage) + 1);
     for (NSNumber *i in [fc.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
         uint32_t idx = i.unsignedIntValue, n = (uint32_t)fc[i].length;
@@ -579,7 +581,7 @@ static void vg_warm_record(NSString *ll, const char *stage, NSDictionary<NSNumbe
         [h closeFile];
     }
 }
-// the list: "name stage" -> its sets, each @[samples, fc]
+// "name stage" -> optional trigger digest followed by the sets, each @[samples, fc]
 static NSDictionary<NSString *, NSArray *> *vg_warm_list(void) {
     static NSDictionary *list;
     static dispatch_once_t once;
@@ -592,11 +594,15 @@ static NSDictionary<NSString *, NSArray *> *vg_warm_list(void) {
             if (w.count < 4 || [line hasPrefix:@"#"]) {
                 continue;
             }
+            NSString *k = [NSString stringWithFormat:@"%@ %@", w[0], w[1]];
+            if ([w[2] isEqual:@"when"]) {
+                m[k] = [NSMutableArray arrayWithObject:w[3]];
+                continue;
+            }
             NSDictionary *fc = vg_fc_parse([w subarrayWithRange:NSMakeRange(3, w.count - 3)]);
             if (!fc.count) {
                 continue;
             }
-            NSString *k = [NSString stringWithFormat:@"%@ %@", w[0], w[1]];
             if (!m[k]) {
                 m[k] = [NSMutableArray array];
             }
@@ -612,12 +618,24 @@ static NSDictionary<NSString *, NSArray *> *vg_warm_list(void) {
 static NSMutableDictionary<NSString *, dispatch_group_t> *gWarmInflight;
 static NSData *vg_translate_flagged(NSString *ll, const char *stage, NSDictionary<NSNumber *, NSData *> *fc,
                                     const uint32_t *tgLengths, uint32_t tgCount, NSString **error);
-static void vg_warm_start(NSString *ll, const char *stage, NSDictionary<NSNumber *, NSData *> *fc) {
+static void vg_warm_start(NSString *ll, const char *stage, NSDictionary<NSNumber *, NSData *> *fc,
+                          const uint32_t *tg, uint32_t tgCount) {
     if (gWarming || !fc.count || getenv("VGMTL_NOWARM")) {
         return;
     }
     NSString *name = vg_ll_entry(ll, stage) ?: vg_ll_name(ll);
     NSArray *sets = vg_warm_list()[[NSString stringWithFormat:@"%@ %s", name, stage]];
+    NSData *lengths = nil;
+    if ([sets.firstObject isKindOfClass:[NSString class]]) {
+        if (@available(macOS 11.0, *)) {
+            return;
+        }
+        if (gStageInCount || ![sets.firstObject isEqual:vg_disk_key(NULL, ll, stage, fc, tg, tgCount)]) {
+            return;
+        }
+        sets = [sets subarrayWithRange:NSMakeRange(1, sets.count - 1)];
+        lengths = [NSData dataWithBytes:tg length:tgCount * sizeof(*tg)];
+    }
     if (!sets.count) {
         return;
     }
@@ -652,7 +670,9 @@ static void vg_warm_start(NSString *ll, const char *stage, NSDictionary<NSNumber
             gWarming = 1;
             vg_translate_set_samples(samples);
             const char *st = stageName.UTF8String;
-            NSString *key = vg_translate_key(ll, st, fc2, NULL, 0);
+            const uint32_t *words = lengths.bytes;
+            uint32_t count = (uint32_t)(lengths.length / sizeof(*words));
+            NSString *key = vg_translate_key(ll, st, fc2, words, count);
             dispatch_group_t g = dispatch_group_create();
             dispatch_group_enter(g);
             BOOL mine = NO;
@@ -664,7 +684,7 @@ static void vg_warm_start(NSString *ll, const char *stage, NSDictionary<NSNumber
             }
             if (mine) {
                 NSString *why = nil;
-                if (!vg_translate_flagged(ll, st, fc2, NULL, 0, &why)) {
+                if (!vg_translate_flagged(ll, st, fc2, words, count, &why)) {
                     vglog("warm-up: a set failed: %s", why.UTF8String);
                 }
                 @synchronized(gWarmInflight) {
@@ -713,7 +733,7 @@ static NSData *vg_translate_flagged(NSString *ll, const char *stage, NSDictionar
     NSData *spv = dkey ? vg_disk_get(dkey) : nil;
     if (!spv && !gWarming) {
         vg_warm_record(ll, stage, fc);
-        vg_warm_start(ll, stage, fc);
+        vg_warm_start(ll, stage, fc, tgLengths, tgCount);
     }
     if (spv) {
         vg_perf(VG_PERF_DISK_HIT, spv.length, 0);
