@@ -1,0 +1,275 @@
+From: Martin Wimpress <code@wimpress.io>
+Date: Mon, 21 Dec 2026 14:25:53 +0000
+Subject: [PATCH] venus: profile image cache and seqno wait costs
+
+Use the existing VGMTL performance mode to report cache pressure and
+requested versus elapsed sleep time. Keep the wait and watchdog unchanged.
+
+Refs: WW-1045
+---
+diff --git a/src/virtio/vulkan/vn_common.c b/src/virtio/vulkan/vn_common.c
+index ff34358..de85113 100644
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
+@@ -12,6 +12,12 @@
+
+ #include <stdarg.h>
+
++#if DETECT_OS_APPLE
++#include <os/log.h>
++#include <unistd.h>
++static os_log_t vn_profile_log_handle;
++#endif
++
+ #include "util/log.h"
+ #include "util/os_misc.h"
+ #include "util/u_debug.h"
+@@ -65,6 +71,13 @@ vn_env_init_once(void)
+       parse_debug_string(os_get_option("VN_DEBUG"), vn_debug_options);
+    vn_env.perf =
+       parse_debug_string(os_get_option("VN_PERF"), vn_perf_options);
++#if DETECT_OS_APPLE
++   const char *profile = os_get_option("VGMTL_PERF");
++   vn_env.profile = (profile && (profile[0] == '1' || profile[0] == '2')) ||
++      access("/Library/GPUBundles/VirtioGPUMetal-perf", F_OK) == 0;
++   if (vn_env.profile)
++      vn_profile_log_handle = os_log_create("local.homelab.VirtioGPUMetal", "plugin");
++#endif
+ }
+
+ void
+@@ -105,6 +118,21 @@ vn_log(struct vn_instance *instance, const char *format, ...)
+    /* instance may be NULL or partially initialized */
+ }
+
++void
++vn_profile_log(const char *format, ...)
++{
++   char message[512];
++   va_list ap;
++   va_start(ap, format);
++   vsnprintf(message, sizeof(message), format, ap);
++   va_end(ap);
++#if DETECT_OS_APPLE
++   os_log(vn_profile_log_handle, "%{public}s", message);
++#else
++   mesa_log(MESA_LOG_DEBUG, "MESA-VIRTIO", "%s", message);
++#endif
++}
++
+ VkResult
+ vn_log_result(struct vn_instance *instance,
+               VkResult result,
+@@ -157,10 +185,51 @@ vn_watchdog_acquire(struct vn_watchdog *watchdog, bool alive)
+    return true;
+ }
+
++/* Process totals, sampled only with VGMTL_PERF. Log outside the watchdog
++ * lock, at a bounded cadence, so reporting does not hold up other waiters. */
++static void
++vn_relax_profile_report(struct vn_relax_state *state, uint64_t ns)
++{
++   static uint64_t count, time_ns, sleep_ns, requested_us, sleeps, slow;
++   static uint64_t no_sleep_count, no_sleep_ns;
++   p_atomic_add(&time_ns, ns);
++   p_atomic_add(&sleep_ns, state->profile_sleep_ns);
++   p_atomic_add(&requested_us, state->profile_requested_us);
++   p_atomic_add(&sleeps, state->profile_sleeps);
++   if (!state->profile_sleeps) {
++      p_atomic_inc(&no_sleep_count);
++      p_atomic_add(&no_sleep_ns, ns);
++   }
++   const uint64_t n = p_atomic_inc_return(&count);
++   if (ns >= 4000000) {
++      const uint64_t s = p_atomic_inc_return(&slow);
++      if (s <= 64 || s % 128 == 0) {
++         vn_profile_log("venus slow %s wait: %.3f ms, %u yields, %u sleeps, "
++                        "requested %.3f ms, slept %.3f ms, first sleep %.3f ms",
++                        state->reason_str, ns / 1e6, state->iter - state->profile_sleeps,
++                        state->profile_sleeps, state->profile_requested_us / 1e3,
++                        state->profile_sleep_ns / 1e6, state->profile_first_sleep_ns / 1e6);
++      }
++   }
++   if (n % 1024 == 0) {
++      vn_profile_log("venus seqno waits: %" PRIu64 " count, %" PRIu64 " slow, %.3f ms total, "
++                     "%" PRIu64 " sleeps, requested %.3f ms, slept %.3f ms, "
++                     "%" PRIu64 " unslept waits, %.3f ms unslept total",
++                     n, p_atomic_read(&slow), p_atomic_read(&time_ns) / 1e6,
++                     p_atomic_read(&sleeps), p_atomic_read(&requested_us) / 1e3,
++                     p_atomic_read(&sleep_ns) / 1e6,
++                     p_atomic_read(&no_sleep_count), p_atomic_read(&no_sleep_ns) / 1e6);
++   }
++}
++
+ void
+ vn_relax_fini(struct vn_relax_state *state)
+ {
++   uint64_t profile_ns = state->profile_start_ns ?
++      os_time_get_nano() - state->profile_start_ns : 0;
+    vn_watchdog_release(&state->instance->ring.watchdog);
++   if (state->profile_start_ns)
++      vn_relax_profile_report(state, profile_ns);
+ }
+
+ static inline const char *
+@@ -246,6 +315,9 @@ vn_relax_init(struct vn_instance *instance, enum vn_relax_reason reason)
+       .iter = 0,
+       .profile = vn_relax_get_profile(reason),
+       .reason_str = vn_relax_reason_string(reason),
++      .profile_start_ns = vn_env.profile &&
++         (reason == VN_RELAX_REASON_RING_SEQNO || reason == VN_RELAX_REASON_TLS_RING_SEQNO) ?
++         os_time_get_nano() : 0,
+    };
+ }
+
+@@ -304,7 +376,16 @@ vn_relax(struct vn_relax_state *state)
+    }
+
+    const uint32_t shift = util_last_bit(*iter) - busy_wait_order - 1;
+-   os_time_sleep(base_sleep_us << shift);
++   const uint32_t sleep_us = base_sleep_us << shift;
++   const int64_t before = state->profile_start_ns ? os_time_get_nano() : 0;
++   os_time_sleep(sleep_us);
++   if (state->profile_start_ns) {
++      const uint64_t ns = os_time_get_nano() - before;
++      if (!state->profile_sleeps++)
++         state->profile_first_sleep_ns = ns;
++      state->profile_sleep_ns += ns;
++      state->profile_requested_us += sleep_us;
++   }
+ }
+
+ struct vn_ring *
+diff --git a/src/virtio/vulkan/vn_common.h b/src/virtio/vulkan/vn_common.h
+index ac4191e..247bb51 100644
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -181,6 +181,7 @@ struct vn_refcount {
+ struct vn_env {
+    uint64_t debug;
+    uint64_t perf;
++   bool profile;
+ };
+ extern struct vn_env vn_env;
+
+@@ -245,6 +246,11 @@ struct vn_relax_state {
+    const struct vn_relax_profile profile;
+    const char *reason_str;
+    uint32_t missed; /* macOS: watchdog checks in a row that found the ring not alive */
++   int64_t profile_start_ns;
++   uint64_t profile_sleep_ns;
++   uint64_t profile_requested_us;
++   uint64_t profile_first_sleep_ns;
++   uint32_t profile_sleeps;
+ };
+
+ /* TLS ring
+@@ -298,6 +304,9 @@ void
+ vn_log(struct vn_instance *instance, const char *format, ...)
+    PRINTFLIKE(2, 3);
+
++void
++vn_profile_log(const char *format, ...) PRINTFLIKE(1, 2);
++
+ VkResult
+ vn_log_result(struct vn_instance *instance,
+               VkResult result,
+diff --git a/src/virtio/vulkan/vn_image.c b/src/virtio/vulkan/vn_image.c
+index f94726b..72255be 100644
+--- a/src/virtio/vulkan/vn_image.c
++++ b/src/virtio/vulkan/vn_image.c
+@@ -85,6 +85,26 @@ vn_image_cache_debug_dump(struct vn_image_reqs_cache *cache)
+    vn_log(NULL, "  hit %u\n", cache->debug.cache_hit_count);
+    vn_log(NULL, "  miss %u\n", cache->debug.cache_miss_count);
+    vn_log(NULL, "  skip %u\n", cache->debug.cache_skip_count);
++   vn_log(NULL, "  evict %u\n", cache->debug.cache_evict_count);
++}
++
++static void
++vn_image_cache_profile(struct vn_image_reqs_cache *cache, bool synchronous)
++{
++   if (!vn_env.profile)
++      return;
++   const uint32_t creates = p_atomic_inc_return(&cache->debug.create_count);
++   const uint32_t sync = synchronous ? p_atomic_inc_return(&cache->debug.create_sync_count) :
++      p_atomic_read(&cache->debug.create_sync_count);
++   if (creates % 1024 == 0 || (synchronous && sync % 64 == 0)) {
++      vn_profile_log("venus image cache: capacity %u, creates %u, sync %u, hits %u, "
++                     "misses %u, skips %u, evictions %u",
++                     IMAGE_REQS_CACHE_MAX_ENTRIES, creates, sync,
++                     p_atomic_read(&cache->debug.cache_hit_count),
++                     p_atomic_read(&cache->debug.cache_miss_count),
++                     p_atomic_read(&cache->debug.cache_skip_count),
++                     p_atomic_read(&cache->debug.cache_evict_count));
++   }
+ }
+
+ static bool
+@@ -94,8 +114,10 @@ vn_image_get_image_reqs_key(struct vn_device *dev,
+ {
+    struct mesa_sha1 sha1_ctx;
+
+-   if (!dev->image_reqs_cache.ht)
++   if (!dev->image_reqs_cache.ht) {
++      p_atomic_inc(&dev->image_reqs_cache.debug.cache_skip_count);
+       return false;
++   }
+
+    _mesa_sha1_init(&sha1_ctx);
+
+@@ -145,7 +167,7 @@ vn_image_get_image_reqs_key(struct vn_device *dev,
+       }
+       default:
+          /* Skip cache for unsupported pNext */
+-         dev->image_reqs_cache.debug.cache_skip_count++;
++         p_atomic_inc(&dev->image_reqs_cache.debug.cache_skip_count);
+          return false;
+       }
+    }
+@@ -299,6 +321,7 @@ vn_image_store_reqs_in_cache(struct vn_device *dev,
+
+       _mesa_hash_table_remove_key(cache->ht, cache_entry->key);
+       list_del(&cache_entry->head);
++      p_atomic_inc(&cache->debug.cache_evict_count);
+    } else {
+       cache_entry = vk_zalloc(alloc, sizeof(*cache_entry), VN_DEFAULT_ALIGN,
+                               VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+@@ -481,13 +504,16 @@ vn_image_init(struct vn_device *dev,
+    if (cacheable && vn_image_init_reqs_from_cache(dev, img, key)) {
+       vn_async_vkCreateImage(dev->primary_ring, device, create_info, NULL,
+                              &image);
++      vn_image_cache_profile(&dev->image_reqs_cache, false);
+       return VK_SUCCESS;
+    }
+
+    result = vn_call_vkCreateImage(dev->primary_ring, device, create_info,
+                                   NULL, &image);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      vn_image_cache_profile(&dev->image_reqs_cache, true);
+       return result;
++   }
+
+    const uint32_t plane_count = vn_image_get_plane_count(create_info);
+    vn_image_init_memory_requirements(img, dev, plane_count);
+@@ -495,6 +521,7 @@ vn_image_init(struct vn_device *dev,
+    if (cacheable)
+       vn_image_store_reqs_in_cache(dev, key, plane_count, img->requirements);
+
++   vn_image_cache_profile(&dev->image_reqs_cache, true);
+    return VK_SUCCESS;
+ }
+
+diff --git a/src/virtio/vulkan/vn_image.h b/src/virtio/vulkan/vn_image.h
+index 7e0b9e2..93e5e91 100644
+--- a/src/virtio/vulkan/vn_image.h
++++ b/src/virtio/vulkan/vn_image.h
+@@ -39,5 +39,8 @@ struct vn_image_reqs_cache {
+       uint32_t cache_hit_count;
+       uint32_t cache_miss_count;
+       uint32_t cache_skip_count;
++      uint32_t cache_evict_count;
++      uint32_t create_count;
++      uint32_t create_sync_count;
+    } debug;
+ };
