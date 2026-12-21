@@ -1089,6 +1089,42 @@ BOOL vg_surface_full_write(VGMTLTexture *t, NSUInteger x, NSUInteger y, NSUInteg
         return NO;
     }
     NSUInteger rows = region.size.height, depth = region.size.depth;
+    VGMTLTexture *root = _parent ?: self;
+    if (toImage && root->_srcBuffer) {
+        // Binding or reading refreshes the image from this buffer. An image-only upload would be lost.
+        id<MTLBuffer> backing = root->_srcBuffer;
+        NSUInteger x = region.origin.x, y = region.origin.y, width = region.size.width;
+        if (level || slice || region.origin.z || depth != 1 || x > root->_width || width > root->_width - x ||
+            y > root->_height || rows > root->_height - y || f->bytes != vg_bytes_per_pixel(root->_pixelFormat) ||
+            width > bpr / f->bytes || (rows > 1 && bpr > (NSUIntegerMax - width * f->bytes) / (rows - 1))) {
+            return NO;
+        }
+        uint8_t *base = backing.contents;
+        if (!base || !bytes) {
+            return NO;
+        }
+        base += root->_srcOffset + y * root->_srcBpr + x * f->bytes;
+        NSUInteger active = width * f->bytes;
+        uint8_t *snapshot = NULL;
+        if ((uintptr_t)bytes < (uintptr_t)base + (rows - 1) * root->_srcBpr + active &&
+            (uintptr_t)base < (uintptr_t)bytes + (rows - 1) * bpr + active) {
+            // A destination row can overlap a later source row, even when the strides differ.
+            snapshot = malloc(rows * active);
+            if (!snapshot) {
+                return NO;
+            }
+            for (NSUInteger row = 0; row < rows; row++) {
+                memcpy(snapshot + row * active, (const uint8_t *)bytes + row * bpr, active);
+            }
+            bytes = snapshot;
+            bpr = active;
+        }
+        for (NSUInteger row = 0; row < rows; row++) {
+            memcpy(base + row * root->_srcBpr, (const uint8_t *)bytes + row * bpr, active);
+        }
+        free(snapshot);
+        return YES;
+    }
     if (!bpi) {
         bpi = bpr * rows;
     }
@@ -1987,7 +2023,10 @@ static kern_return_t vg_surface_pull_locked(VGMTLTexture *t, uint32_t seed) {
 id<MTLTexture> vg_new_buffer_texture(id<MTLBuffer> buffer, MTLTextureDescriptor *d, NSUInteger offset, NSUInteger bpr) {
     const vg_format *f = vg_format_of(d.pixelFormat);
     // Mip levels (round 11: WindowServer makes a 54x54 one with 6, and it was refused -- nothing drew): taken, as one.
-    if (!f || (f->aspect & ~VK_IMAGE_ASPECT_COLOR_BIT) || d.textureType != MTLTextureType2D || !bpr || bpr % f->bytes || offset + bpr * (d.height - 1) + d.width * f->bytes > buffer.length) {
+    if (!f || (f->aspect & ~VK_IMAGE_ASPECT_COLOR_BIT) || d.textureType != MTLTextureType2D ||
+        !d.width || !d.height || !bpr || bpr % f->bytes || d.width > bpr / f->bytes ||
+        offset > buffer.length || d.width * f->bytes > buffer.length - offset ||
+        d.height - 1 > (buffer.length - offset - d.width * f->bytes) / bpr) {
         vglog("buffer texture: %lux%lu format %lu type %lu, %lu levels, at %lu, %lu bytes per row doesn't fit a %lu-byte "
               "buffer (2D color only)",
               (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.pixelFormat, (unsigned long)d.textureType,
