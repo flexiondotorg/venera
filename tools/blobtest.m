@@ -3,7 +3,7 @@
 // framebuffer back.
 //   sudo VGMTL_ENABLE=1 blobtest [SECONDS]
 #import <Metal/Metal.h>
-#import <IOKit/IOKitLib.h>
+#import "../metal/VirtioGPUMetal/VGIOKit.h"
 #import <objc/message.h>
 #include "../kext/VirtioGPUUserAPI.h"
 

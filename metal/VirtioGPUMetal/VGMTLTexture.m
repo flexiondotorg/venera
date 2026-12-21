@@ -175,7 +175,7 @@ VkFormat vg_vk_format(MTLPixelFormat f) {
 
 // ---- display-surface twins (5c) ------------------------------------------------------------------------------------
 
-#import <IOKit/IOKitLib.h>
+#import "VGIOKit.h"
 #include "../../kext/VirtioGPUUserAPI.h"
 
 static io_connect_t vg_twin_conn(void) {

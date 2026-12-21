@@ -16,7 +16,7 @@
 // Shape after nullmoth/nvidia-macos-driver's NVMTLDevice (plugin/NVMTLDevice.m): the refusal before super's init and
 // the initLimits call are theirs.
 #import "objects.h"
-#import <IOKit/IOKitLib.h>
+#import "VGIOKit.h"
 #import <dlfcn.h>
 #import <objc/message.h>
 #import <objc/runtime.h>

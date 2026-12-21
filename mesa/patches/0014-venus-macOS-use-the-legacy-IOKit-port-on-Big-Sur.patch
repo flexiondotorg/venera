@@ -1,0 +1,17 @@
+From: Martin Wimpress <code@wimpress.io>
+Date: Mon, 21 Dec 2026 01:35:03 +0000
+Subject: [PATCH] venus: use the original IOKit port name before macOS 12
+
+Big Sur exports kIOMasterPortDefault but not kIOMainPortDefault.
+
+Refs: WW-1045
+---
+diff --git a/src/virtio/vulkan/vn_renderer_macos.c b/src/virtio/vulkan/vn_renderer_macos.c
+--- a/src/virtio/vulkan/vn_renderer_macos.c
++++ b/src/virtio/vulkan/vn_renderer_macos.c
+@@ -24,2 +24,5 @@
+ #include <IOKit/IOKitLib.h>
++#if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 120000
++#define kIOMainPortDefault kIOMasterPortDefault
++#endif
+ #include <mach/mach.h>

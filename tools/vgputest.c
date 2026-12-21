@@ -1,6 +1,6 @@
 // vgputest: exercises VirtioGPU.kext's user client the way Venus will (no Mesa needed).
 // Build: tools/build-tools.sh. Run in the VM as root or the console user.
-#include <IOKit/IOKitLib.h>
+#include "../metal/VirtioGPUMetal/VGIOKit.h"
 #include <mach/mach.h>
 #include <stdio.h>
 #include <string.h>

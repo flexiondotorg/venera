@@ -16,7 +16,7 @@
 // host does (the frame, its answer from the guest, then the call's answer). The flag file VirtioGPUMetal-novtfix
 // leaves VideoToolbox as it is.
 #import <Foundation/Foundation.h>
-#import <IOKit/IOKitLib.h>
+#import "VGIOKit.h"
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>

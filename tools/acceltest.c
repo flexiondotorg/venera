@@ -12,7 +12,7 @@
 // Every step is appended to /var/tmp/acceltest.log and synced first, so a panic still says which type did it.
 // Build: tools/build-tools.sh. Run in the VM as root.
 #include <CoreFoundation/CoreFoundation.h>
-#include <IOKit/IOKitLib.h>
+#include "../metal/VirtioGPUMetal/VGIOKit.h"
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <stdarg.h>
