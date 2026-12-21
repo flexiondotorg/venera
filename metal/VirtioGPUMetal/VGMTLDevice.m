@@ -746,7 +746,10 @@ static MTLRenderPipelineDescriptor *vg_link_descriptor(MTLRenderPipelineDescript
 }
 
 // What -[_MTLDevice initLimits] and the base class ask a vendor device (the values NV's NVMTLDevice_contract.m gives).
-- (NSUInteger)featureProfile { return 10002; }
+- (NSUInteger)featureProfile {
+    // Before Ventura, initLimits recognises Mac2 (10001) but leaves maxColorAttachments at zero for 10002.
+    return NSProcessInfo.processInfo.operatingSystemVersion.majorVersion < 13 ? 10001 : 10002;
+}
 // Core Animation's capability questions (CA::OGL::new_metal_context), answered here rather than by the base class:
 // in WindowServer the base class claimed tile shaders, and CA's calculate_average_luma took its Apple-GPU tile path and
 // aborted (5b). We are a Mac2 / Metal3 GPU without tile shading, memoryless targets, framebuffer reads (fetch is
