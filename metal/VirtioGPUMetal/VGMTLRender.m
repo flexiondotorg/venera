@@ -2309,6 +2309,10 @@ static int vg_dbg_next_read(void) { return gDbgReads + 1; }
     if (!channels || channels > 4) {
         return;
     }
+    if (stage) {
+        w = _area.extent.width;
+        h = _area.extent.height;
+    }
     size_t bytes = w * h * bpp;
     VGMTLBuffer *buf = (VGMTLBuffer *)vg_new_buffer(_owner.device, bytes, 0, NULL);
     if (!buf || !buf->_b.map || buf->_b.size < bytes) {
@@ -2348,9 +2352,9 @@ static int vg_dbg_next_read(void) { return gDbgReads + 1; }
     _owner->_tintStep = 0;
     VGMTLTexture *dst = _colorTex[0];
     int32_t side = step == 3 ? 128 : 64;
-    if (!_tintInput || !dst || _owner->_error || _ncolor != 1 || _dbgRefused || _dbgDraws != (step % 2 ? 1u : 2u) ||
+    if (!_tintInput || !dst || _owner->_error || _dbgRefused || _dbgDraws != (step % 2 ? 1u : 2u) ||
         _drawn[0] || _drawn[1] || _drawn[2] != side || _drawn[3] != side ||
-        dst->_width != (NSUInteger)side || dst->_height != (NSUInteger)side || dst->_image == _tintInput->_image ||
+        _area.extent.width != (uint32_t)side || _area.extent.height != (uint32_t)side || dst->_image == _tintInput->_image ||
         _colorInfo[0].imageView != dst->_view || _colorInfo[0].storeOp != VK_ATTACHMENT_STORE_OP_STORE ||
         _colorInfo[0].resolveMode || _colorInfo[0].loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
         return;
@@ -2405,6 +2409,18 @@ static int vg_dbg_next_read(void) { return gDbgReads + 1; }
         }
     } else if (_open && _colorTex[0] && vg_synclog()) {
         VGMTLTexture *dst = _colorTex[0]->_parent ?: _colorTex[0];
+        if (!strcmp(getprogname(), "iconservicesagent") && (_owner->_tintStep ||
+            (_area.extent.width == 64 && _area.extent.height == 64 && _dbgDraws == 2 &&
+             _drawn[2] == 64 && _drawn[3] == 64))) {
+            VGMTLTexture *in = _tintInput;
+            vglog("tintgate cb %p step%u enabled%d error%d colors%u view%d store%u resolve%u "
+                  "dst%zux%zu pf%lu in%p %zux%zu pf%lu same%d pipes%lu",
+                  _owner, _owner->_tintStep, vg_debug_flag("tintstats"), !!_owner->_error, _ncolor,
+                  _colorInfo[0].imageView == _colorTex[0]->_view, _colorInfo[0].storeOp, _colorInfo[0].resolveMode,
+                  _colorTex[0]->_width, _colorTex[0]->_height, (unsigned long)_colorTex[0]->_pixelFormat,
+                  in, in ? in->_width : 0, in ? in->_height : 0, in ? (unsigned long)in->_pixelFormat : 0,
+                  in && in->_image == dst->_image, (unsigned long)_dbgPipes.count);
+        }
         vglog("synclog pass cb %p dst %p/s%u %ux%u load%u draws%u refused%u clip %d,%d-%d,%d %s:%s",
               _owner, dst, dst->_surface ? IOSurfaceGetID(dst->_surface) : 0, _area.extent.width, _area.extent.height,
               (unsigned)_colorInfo[0].loadOp, _dbgDraws, _dbgRefused, _drawn[0], _drawn[1], _drawn[2], _drawn[3],
