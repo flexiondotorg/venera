@@ -19,6 +19,7 @@
 //   data from the vertex buffers by device address (a push-constant block), and drawPatches is a patch-list draw.
 #import "objects.h"
 #import <CommonCrypto/CommonDigest.h>
+#include <math.h>
 #import <objc/runtime.h>
 #include "nvmtl_fetch_copy.h"
 #include "VGMTLTess.h"
@@ -808,6 +809,7 @@ id<MTLRenderPipelineState> vg_new_render_pipeline(id<MTLDevice> device, MTLRende
     uint32_t _laMask;                        // attachments that are luminance-alpha surfaces' textures
     NSMutableOrderedSet *_dbgPipes;          // debugging (VirtioGPUMetal-passlog): what this pass drew with
     uint32_t _dbgDraws, _dbgRefused, _dbgSplits;
+    VGMTLTexture *_tintInput;
     NSMutableArray *_dbgUniforms;   // (name, stage, VkBuffer, offset) of each draw's buffer 0, copied out at endEncoding
     NSMutableString *_dbgSeq;
     NSMutableDictionary *_dbgInline;   // setBytes allocations share an arena. Never read past this binding's upload.
@@ -1109,6 +1111,11 @@ static BOOL vg_passlog(void) {
             uint32_t b = _pso->_fb[k].binding;
             if (_pso->_fb[k].type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && b >= 32 && b < 32 + kVGMaxTextureSlots) {
                 VGMTLTexture *tx = _ft.tex[b - 32];
+                if (!detailed && b == 32 && !strcmp(getprogname(), "iconservicesagent") &&
+                    ((_owner->_tintStep && _dbgDraws == 1) ||
+                     (_dbgDraws == 2 && [_pso->_name hasPrefix:@"plane_image_stretch"]))) {
+                    _tintInput = tx;
+                }
                 if (b == 35 && tx && vg_mask_size(tx->_width, tx->_height) &&
                     !strcmp(getprogname(), "WindowServer") && vg_synclog()) {
                     vglog("synclog mask draw: cb %p tex %p pso %p %s fragment %s", _owner, tx, _pso,
@@ -2278,6 +2285,94 @@ static int vg_dbg_next_read(void) { return gDbgReads + 1; }
         }];
     }
 }
+// Statistics only, after rendering has ended and feedback images are back in GENERAL.
+- (void)tintStats:(VGMTLTexture *)t stage:(unsigned)stage {
+    VGMTLTexture *root = t->_parent ?: t;
+    size_t w = t->_width, h = t->_height;
+    MTLPixelFormat pf = t->_pixelFormat;
+    MTLTextureSwizzleChannels s = t->_swz;
+    vglog("tintstat cb %p stage%u tex%p root%p %zux%zu pf%lu vk%d swz%u,%u,%u,%u", _owner, stage, t, root, w, h,
+          (unsigned long)pf, t->_format, (unsigned)s.red, (unsigned)s.green, (unsigned)s.blue, (unsigned)s.alpha);
+    if (!w || !h || w > 128 || h > 128 || root->_surface || root->_srcBuffer || !root->_image ||
+        root->_type != MTLTextureType2D || root->_layers != 1 || root->_mips != 1 || root->_samples > 1 ||
+        root->_storage > MTLStorageModePrivate || root->_aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
+        !(root->_imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || root->_format != t->_format ||
+        w != root->_width || h != root->_height) {
+        return;
+    }
+    BOOL half = pf == MTLPixelFormatRGBA16Float || pf == MTLPixelFormatRG16Float || pf == MTLPixelFormatR16Float;
+    if (!half && pf != MTLPixelFormatA8Unorm && pf != MTLPixelFormatR8Unorm && pf != MTLPixelFormatRG8Unorm &&
+        pf != MTLPixelFormatRGBA8Unorm && pf != MTLPixelFormatBGRA8Unorm) {
+        return;
+    }
+    size_t bpp = vg_bytes_per_pixel(pf), channels = bpp / (half ? 2 : 1);
+    if (!channels || channels > 4) {
+        return;
+    }
+    size_t bytes = w * h * bpp;
+    VGMTLBuffer *buf = (VGMTLBuffer *)vg_new_buffer(_owner.device, bytes, 0, NULL);
+    if (!buf || !buf->_b.map || buf->_b.size < bytes) {
+        return;
+    }
+    VkBufferImageCopy c = {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {(uint32_t)w, (uint32_t)h, 1}};
+    [_owner barrier];
+    gVk.vkCmdCopyImageToBuffer(_owner->_cb, root->_image, VK_IMAGE_LAYOUT_GENERAL, buf->_b.buffer, 1, &c);
+    [_owner barrier];
+    [_owner addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            return;
+        }
+        const uint8_t *p = buf->_b.map;
+        unsigned nz[4] = {0}, mid[4] = {0}, bad = 0;
+        double sum[4] = {0};
+        for (size_t i = 0; i < w * h * channels; i++) {
+            float v = half ? vg_half(((const uint16_t *)p)[i]) : p[i] / 255.f;
+            if (!isfinite(v)) {
+                bad++;
+                continue;
+            }
+            nz[i % channels] += v > 0;
+            mid[i % channels] += v >= 0.5f;
+            sum[i % channels] += v;
+        }
+        memset(buf->_b.map, 0, bytes);
+        double n = w * h;
+        vglog("tintstat cb %p stage%u nz%u,%u,%u,%u mid%u,%u,%u,%u mean%.4f,%.4f,%.4f,%.4f bad%u",
+              cb, stage, nz[0], nz[1], nz[2], nz[3], mid[0], mid[1], mid[2], mid[3],
+              sum[0] / n, sum[1] / n, sum[2] / n, sum[3] / n, bad);
+    }];
+}
+
+- (void)tintChain {
+    unsigned step = _owner->_tintStep;
+    _owner->_tintStep = 0;
+    VGMTLTexture *dst = _colorTex[0];
+    int32_t side = step == 3 ? 128 : 64;
+    if (!_tintInput || !dst || _owner->_error || _ncolor != 1 || _dbgRefused || _dbgDraws != (step % 2 ? 1u : 2u) ||
+        _drawn[0] || _drawn[1] || _drawn[2] != side || _drawn[3] != side ||
+        dst->_width != (NSUInteger)side || dst->_height != (NSUInteger)side || dst->_image == _tintInput->_image ||
+        _colorInfo[0].imageView != dst->_view || _colorInfo[0].storeOp != VK_ATTACHMENT_STORE_OP_STORE ||
+        _colorInfo[0].resolveMode || _colorInfo[0].loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
+        return;
+    }
+    if (!step) {
+        static _Atomic int chains;
+        if (chains >= 3 || ![_dbgPipes.firstObject isEqual:@"plane__vertex+plane_color_fragment"] ||
+            ![_dbgPipes.lastObject hasPrefix:@"plane_image_stretch"] || !vg_debug_flag("tintstats") || chains++ >= 3) {
+            return;
+        }
+        [self tintStats:_tintInput stage:0];
+    } else if (_tintInput->_image != _owner->_tintPrevious ||
+               ![_dbgPipes.firstObject isEqual:step == 3 ? @"primitive_image_vertex+primitive_image_fragment"
+                                                        : @"plane__vertex+filter_blur_fragment"] ||
+               (step == 2 && ![_dbgPipes.lastObject isEqual:@"plane__vertex+filter_color_fragment"])) {
+        return;
+    }
+    [self tintStats:dst stage:step + 1];
+    _owner->_tintPrevious = dst->_image;
+    _owner->_tintStep = step == 3 ? 0 : step + 1;
+}
+
 - (void)endEncoding {
     if (_open && _drawn[2] > _drawn[0]) {
         for (uint32_t i = 0; i < _ncolor; i++) {
@@ -2344,6 +2439,8 @@ static int vg_dbg_next_read(void) { return gDbgReads + 1; }
             [self dbgReadBack];
             [self dbgUniformsBack];
             [self dbgPassDump];
+        } else if ((_tintInput || _owner->_tintStep) && vg_synclog()) {
+            [self tintChain];
         }
         _owner->_nfeedback = 0;   // back in GENERAL: later descriptor sets say so
         _open = NO;
