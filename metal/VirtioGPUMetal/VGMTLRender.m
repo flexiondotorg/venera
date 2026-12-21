@@ -18,6 +18,7 @@
 //   a generated vertex and control stage in front of it; the control stage pulls the per-control-point and per-patch
 //   data from the vertex buffers by device address (a push-constant block), and drawPatches is a patch-list draw.
 #import "objects.h"
+#import <CommonCrypto/CommonDigest.h>
 #import <objc/runtime.h>
 #include "nvmtl_fetch_copy.h"
 #include "VGMTLTess.h"
@@ -207,6 +208,7 @@ enum { kVGMaxColor = 8 };
 @interface VGMTLRenderPipelineState : NSObject <MTLRenderPipelineState> {
 @public
     NSString *_name;
+    char _maskSHA[2 * CC_SHA256_DIGEST_LENGTH + 1];
     VkShaderModule _vs, _fs;
     VkDescriptorSetLayout _dsl[4];   // 0 vertex, 1 fragment, 2 empty, 3 framebuffer fetch (only with _fetchMask)
     uint32_t _fetchMask;             // [[color(n)]] the fragment stage reads
@@ -547,6 +549,14 @@ id<MTLRenderPipelineState> vg_new_render_pipeline(id<MTLDevice> device, MTLRende
         NSData *vs = vg_translate([vf vgLL], "vertex", [vf vgFC], NULL, 0, &why);
         NSData *fs = ff && vs ? vg_translate([ff vgLL], "fragment", [ff vgFC], NULL, 0, &why) : nil;
         vg_translate_set_samples(0);
+        if (fs && vg_synclog() && !strcmp(getprogname(), "WindowServer") &&
+            [d.fragmentFunction.name isEqualToString:@"fixed_frag_lpf_cpf"]) {
+            unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+            CC_SHA256(fs.bytes, (CC_LONG)fs.length, digest);
+            for (size_t i = 0; i < sizeof(digest); i++) {
+                snprintf(p->_maskSHA + 2 * i, 3, "%02x", digest[i]);
+            }
+        }
         uint32_t declared = 0, fetch = fs ? vg_spirv_fetch_mask(fs, &declared) : 0;
         if (declared) {
             vglog("render pipeline %s: framebuffer inputs declared 0x%x, read 0x%x%s", p->_name.UTF8String, declared, fetch,
@@ -1094,6 +1104,11 @@ static BOOL vg_passlog(void) {
             uint32_t b = _pso->_fb[k].binding;
             if (_pso->_fb[k].type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && b >= 32 && b < 32 + kVGMaxTextureSlots) {
                 VGMTLTexture *tx = _ft.tex[b - 32];
+                if (b == 35 && tx && tx->_la && tx->_width == 100 && tx->_height == 94 &&
+                    !strcmp(getprogname(), "WindowServer") && vg_synclog()) {
+                    vglog("synclog mask draw: cb %p tex %p pso %p %s fragment %s", _owner, tx, _pso,
+                          _pso->_name.UTF8String, _pso->_maskSHA[0] ? _pso->_maskSHA : "untraced");
+                }
                 if (!detailed) {
                     if (!tx) continue;
                     VGMTLTexture *src = tx->_parent ?: tx;

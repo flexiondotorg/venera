@@ -142,6 +142,11 @@ static void vg_texture_la_view(VGMTLTexture *t, VkImageViewType vtype, VkImageSu
     VkImageViewUsageCreateInfo uci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, NULL, VK_IMAGE_USAGE_SAMPLED_BIT};
     VkImageViewCreateInfo vci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, &uci, 0, t->_image, vtype, t->_format,
                                  vg_components_la(t->_swz), range};
+    // Diagnostic only: change one component of the measured LA08 sampling view.
+    if (vg_mask_log(t->_width, t->_height) && t->_surface && IOSurfaceGetPixelFormat(t->_surface) == 'LA08' &&
+        t->_pixelFormat == MTLPixelFormatRG8Unorm && vg_swz_identity(t->_swz) && vg_debug_flag("maskgreen")) {
+        vci.components.g = VK_COMPONENT_SWIZZLE_G;
+    }
     if (gVk.vkCreateImageView(gVk.device, &vci, NULL, &t->_sampleView) == VK_SUCCESS) {
         vg_mask_view(t, t->_sampleView, &vci);
         t->_la = YES;
@@ -2142,9 +2147,9 @@ id<MTLTexture> vg_new_surface_texture(id<MTLDevice> device, MTLTextureDescriptor
     }
     if (vg_mask_log(d.width, d.height)) {
         MTLTextureSwizzleChannels s = d.swizzle;
-        vglog("synclog mask wrap: surface %u plane %lu pf%lu swz %u,%u,%u,%u", IOSurfaceGetID(surface),
+        vglog("synclog mask wrap: surface %u plane %lu pf%lu swz %u,%u,%u,%u usage %lu", IOSurfaceGetID(surface),
               (unsigned long)plane, (unsigned long)d.pixelFormat, (unsigned)s.red, (unsigned)s.green,
-              (unsigned)s.blue, (unsigned)s.alpha);
+              (unsigned)s.blue, (unsigned)s.alpha, (unsigned long)d.usage);
     }
     // One GPU image per IOSurface plane in this process (5c). Every wrapper Core Animation makes of the same surface
     // is a view of the first one, so GPU reads see GPU writes in queue order. With a private image per wrapper, synced
