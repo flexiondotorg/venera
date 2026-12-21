@@ -477,6 +477,13 @@ VkDescriptorSet vg_write_set(VGMTLCommandBuffer *cmd, VkDescriptorSetLayout dsl,
                                                type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && tex->_sampleView ? tex->_sampleView
                                                                                                           : tex->_view,
                                                layout};
+            if (type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && slot == 3 && tex->_width == 100 && tex->_height == 94 &&
+                !strcmp(getprogname(), "WindowServer") && vg_synclog()) {
+                VGMTLTexture *root = tex->_parent ?: tex;
+                vglog("synclog mask bind: cb %p t3 binding %u surface %u tex %p root %p image %p view %p pf%lu vk%d",
+                      cmd, b, root->_surface ? IOSurfaceGetID(root->_surface) : 0, tex, root, tex->_image,
+                      iinfo[i].imageView, (unsigned long)tex->_pixelFormat, tex->_format);
+            }
             if (type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
                 [cmd fail:[NSString stringWithFormat:@"%@: combined image-samplers aren't supported yet", who]];
                 return VK_NULL_HANDLE;

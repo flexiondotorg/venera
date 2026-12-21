@@ -126,6 +126,22 @@ static VkComponentMapping vg_components_la(MTLTextureSwizzleChannels s) {
     }
     return (VkComponentMapping){out[0], out[1], out[2], out[3]};
 }
+
+static BOOL vg_mask_log(NSUInteger width, NSUInteger height) {
+    return width == 100 && height == 94 && !strcmp(getprogname(), "WindowServer") && vg_synclog();
+}
+
+static void vg_mask_view(VGMTLTexture *t, VkImageView view, const VkImageViewCreateInfo *vci) {
+    VGMTLTexture *root = t->_parent ?: t;
+    if (!vci->subresourceRange.baseMipLevel && vg_mask_log(root->_width, root->_height)) {
+        MTLTextureSwizzleChannels s = t->_swz;
+        VkComponentMapping m = vci->components;
+        vglog("synclog mask view: tex %p root %p image %p view %p pf%lu vk%d swz %u,%u,%u,%u map %d,%d,%d,%d",
+              t, root, vci->image, view, (unsigned long)t->_pixelFormat, vci->format,
+              (unsigned)s.red, (unsigned)s.green, (unsigned)s.blue, (unsigned)s.alpha, m.r, m.g, m.b, m.a);
+    }
+}
+
 // t (a whole image, or a view's range in `range`) becomes an LA texture: its sampling view
 static void vg_texture_la_view(VGMTLTexture *t, VkImageViewType vtype, VkImageSubresourceRange range) {
     if (t->_sampleView || !vg_two_channel(t->_pixelFormat)) {
@@ -135,6 +151,7 @@ static void vg_texture_la_view(VGMTLTexture *t, VkImageViewType vtype, VkImageSu
     VkImageViewCreateInfo vci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, &uci, 0, t->_image, vtype, t->_format,
                                  vg_components_la(t->_swz), range};
     if (gVk.vkCreateImageView(gVk.device, &vci, NULL, &t->_sampleView) == VK_SUCCESS) {
+        vg_mask_view(t, t->_sampleView, &vci);
         t->_la = YES;
     } else {
         t->_sampleView = VK_NULL_HANDLE;
@@ -1278,6 +1295,9 @@ static VGMTLTexture *vg_new_texture_impl(id<MTLDevice> device, MTLTextureDescrip
         vgtrace("texture: bound (%d), vkCreateImageView", r);
         r = gVk.vkCreateImageView(gVk.device, &vci, NULL, &t->_view);
     }
+    if (r == VK_SUCCESS) {
+        vg_mask_view(t, t->_view, &vci);
+    }
     if (r == VK_SUCCESS && (f->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) && (f->aspect & VK_IMAGE_ASPECT_STENCIL_BIT)) {
         // a depth-stencil attachment views both aspects (5d); sampling views depth only
         vci.subresourceRange.aspectMask = f->aspect;
@@ -1617,6 +1637,7 @@ id<MTLTexture> vg_texture_view_swz(VGMTLTexture *p, MTLPixelFormat pf, MTLTextur
     t->_pixelFormat = pf;
     t->_format = f->vk;
     t->_aspect = f->aspect;
+    vg_mask_view(t, t->_view, &vci);
     if (p->_la && (p->_imageUsage & VK_IMAGE_USAGE_SAMPLED_BIT)) {   // a view of a luminance-alpha surface's image
         vg_texture_la_view(t, vtype, vci.subresourceRange);
     }
@@ -1841,6 +1862,28 @@ static kern_return_t vg_surface_pull_locked(VGMTLTexture *t, uint32_t seed) {
     if (vg_synclog()) {
         vglog("synclog pull: surface %u %lux%lu seed %u synced %u%s", IOSurfaceGetID(t->_surface),
               (unsigned long)t->_width, (unsigned long)t->_height, seed, t->_syncedSeed, t->_neverSynced ? " new" : "");
+    }
+    if (vg_mask_log(t->_width, rows)) {
+        size_t stride = t->_surfaceBpr;
+        uint32_t sid = IOSurfaceGetID(t->_surface);
+        vglog("synclog mask upload: surface %u seed %u root %p image %p fourcc %08x plane %lu stride %zu bytes %u",
+              sid, seed, t, t->_image, (unsigned)IOSurfaceGetPixelFormat(t->_surface), (unsigned long)t->_plane,
+              stride, (unsigned)f->bytes);
+        if (up.map && stride <= up.size / rows && f->bytes <= stride / t->_width) {
+            for (unsigned lane = 0; lane < f->bytes; lane++) {
+                unsigned lo = 255, hi = 0, nz = 0;
+                for (size_t y = 0; y < rows; y++) {
+                    const uint8_t *row = (const uint8_t *)up.map + y * stride;
+                    for (size_t x = 0; x < t->_width; x++) {
+                        unsigned v = row[x * f->bytes + lane];
+                        lo = MIN(lo, v);
+                        hi = MAX(hi, v);
+                        nz += v != 0;
+                    }
+                }
+                vglog("synclog mask bytes: surface %u byte %u min %u max %u nonzero %u", sid, lane, lo, hi, nz);
+            }
+        }
     }
     if (t->_shareRes) {
         // A shared image (5d): uploaded now. Left for our next submit, it could land after the other process put a
@@ -2096,6 +2139,12 @@ id<MTLTexture> vg_new_surface_texture(id<MTLDevice> device, MTLTextureDescriptor
               (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.pixelFormat, sw, sh, bpr,
               IOSurfaceGetBytesPerElementOfPlane(surface, plane));
         return nil;
+    }
+    if (vg_mask_log(d.width, d.height)) {
+        MTLTextureSwizzleChannels s = d.swizzle;
+        vglog("synclog mask wrap: surface %u plane %lu pf%lu swz %u,%u,%u,%u", IOSurfaceGetID(surface),
+              (unsigned long)plane, (unsigned long)d.pixelFormat, (unsigned)s.red, (unsigned)s.green,
+              (unsigned)s.blue, (unsigned)s.alpha);
     }
     // One GPU image per IOSurface plane in this process (5c). Every wrapper Core Animation makes of the same surface
     // is a view of the first one, so GPU reads see GPU writes in queue order. With a private image per wrapper, synced
