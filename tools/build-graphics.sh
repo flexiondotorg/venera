@@ -63,7 +63,9 @@ tools/build-metal.sh
 tools/build-tools.sh
 xcrun clang -arch x86_64 -mmacosx-version-min=10.14 -std=c11 -O2 -Wall -Wextra -Werror \
   -fno-builtin-memcpy -fno-builtin-memset -I"$MESA_DIR/include" tools/vkmem.c -o build/vkmem
-shasum -a 256 tools/vkmem.c tools/triangle/* >> dist/manifest.txt
+xcrun clang -arch x86_64 -mmacosx-version-min=10.14 -O2 -Wall -fobjc-arc \
+  -framework Foundation -framework Metal -framework IOSurface tools/mtlhandoff.m -o build/mtlhandoff
+shasum -a 256 tools/vkmem.c tools/mtlhandoff.m tools/triangle/* >> dist/manifest.txt
 bash packaging/graphics.sh "$PWD/build/Venera-graphics"
 cd build/Venera-graphics
 mkdir fixtures
