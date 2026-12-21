@@ -2129,7 +2129,11 @@ id<MTLFunction> vg_function_from_ll(id<MTLDevice> device, NSString *ll, NSString
 id<MTLLibrary> vg_new_library_from_url(id<MTLDevice> device, NSData *lib, NSURL *url, NSError **error) {
     gNoVisible = [url.path containsString:@"/CoreImage.framework/"];
     id<MTLLibrary> l = vg_new_library(device, lib, error);
+    BOOL filtered = gNoVisible;
     gNoVisible = NO;
+    if (filtered && vg_debug_flag("stitchlog")) {
+        vglog("stitchlog entries only: %s, %lu names", url.lastPathComponent.UTF8String, (unsigned long)l.functionNames.count);
+    }
     return l;
 }
 
