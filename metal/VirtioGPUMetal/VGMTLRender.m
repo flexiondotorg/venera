@@ -210,6 +210,7 @@ enum { kVGMaxColor = 8 };
 @public
     NSString *_name;
     char _maskSHA[2 * CC_SHA256_DIGEST_LENGTH + 1];
+    NSString *_stretchIDs;
     VkShaderModule _vs, _fs;
     VkDescriptorSetLayout _dsl[4];   // 0 vertex, 1 fragment, 2 empty, 3 framebuffer fetch (only with _fetchMask)
     uint32_t _fetchMask;             // [[color(n)]] the fragment stage reads
@@ -611,6 +612,22 @@ id<MTLRenderPipelineState> vg_new_render_pipeline(id<MTLDevice> device, MTLRende
                     break;
                 }
             }
+            // Cache only the two module digests: the pipeline can predate the trace flag.
+            if (fs && !strcmp(getprogname(), "iconservicesagent") &&
+                [p->_name isEqualToString:@"plane_image_stretch_vertex+plane_image_stretch_fragment"] &&
+                vs.length <= UINT32_MAX && fs.length <= UINT32_MAX) {
+                NSMutableString *ids = [NSMutableString string];
+                for (int j = 0; j < 2; j++) {
+                    NSData *module = j ? fs : vs;
+                    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+                    CC_SHA256(module.bytes, (CC_LONG)module.length, digest);
+                    [ids appendFormat:@" %s=", j ? "fs" : "vs"];
+                    for (size_t k = 0; k < sizeof(digest); k++) {
+                        [ids appendFormat:@"%02x", digest[k]];
+                    }
+                }
+                p->_stretchIDs = ids;
+            }
             p->_vs = vg_module(vs);
             p->_fs = fs ? vg_module(fs) : VK_NULL_HANDLE;
             for (uint32_t i = 0; fs && i < kVGMaxColor; i++) {   // could draw into a luminance-alpha surface
@@ -810,6 +827,7 @@ id<MTLRenderPipelineState> vg_new_render_pipeline(id<MTLDevice> device, MTLRende
     NSMutableOrderedSet *_dbgPipes;          // debugging (VirtioGPUMetal-passlog): what this pass drew with
     uint32_t _dbgDraws, _dbgRefused, _dbgSplits;
     VGMTLTexture *_tintInput;
+    VGMTLRenderPipelineState *_tintPipeline;
     NSMutableArray *_dbgUniforms;   // (name, stage, VkBuffer, offset) of each draw's buffer 0, copied out at endEncoding
     NSMutableString *_dbgSeq;
     NSMutableDictionary *_dbgInline;   // setBytes allocations share an arena. Never read past this binding's upload.
@@ -1115,6 +1133,7 @@ static BOOL vg_passlog(void) {
                     ((_owner->_tintStep && _dbgDraws == 1) ||
                      (_dbgDraws == 2 && [_pso->_name hasPrefix:@"plane_image_stretch"]))) {
                     _tintInput = tx;
+                    _tintPipeline = _pso;
                 }
                 if (b == 35 && tx && vg_mask_size(tx->_width, tx->_height) &&
                     !strcmp(getprogname(), "WindowServer") && vg_synclog()) {
@@ -2293,8 +2312,18 @@ static int vg_dbg_next_read(void) { return gDbgReads + 1; }
     MTLTextureSwizzleChannels s = t->_swz;
     vglog("tintstat cb %p stage%u tex%p root%p %zux%zu pf%lu vk%d swz%u,%u,%u,%u", _owner, stage, t, root, w, h,
           (unsigned long)pf, t->_format, (unsigned)s.red, (unsigned)s.green, (unsigned)s.blue, (unsigned)s.alpha);
-    if (!w || !h || w > 128 || h > 128 || root->_surface || root->_srcBuffer || !root->_image ||
-        root->_type != MTLTextureType2D || root->_layers != 1 || root->_mips != 1 || root->_samples > 1 ||
+    // The stretch input has its own VkImage even when a buffer supplies its pixels. Copy mip zero, never the buffer.
+    BOOL mask = !stage && root == t && w == 48 && h == 48 && pf == MTLPixelFormatBGRA8Unorm;
+    if (!stage) {
+        VGMTLBuffer *src = [root->_srcBuffer isKindOfClass:[VGMTLBuffer class]] ? root->_srcBuffer : nil;
+        vglog("tintsource cb %p surface%d buffer%d nocopy%d bpr%lu type%lu layers%lu mips%lu samples%lu storage%lu usage%x",
+              _owner, !!root->_surface, !!root->_srcBuffer, src && src->_host, (unsigned long)root->_srcBpr,
+              (unsigned long)root->_type, (unsigned long)root->_layers, (unsigned long)root->_mips,
+              (unsigned long)root->_samples, (unsigned long)root->_storage, root->_imageUsage);
+    }
+    if (!w || !h || w > 128 || h > 128 || root->_surface || (root->_srcBuffer && !mask) || !root->_image ||
+        root->_type != MTLTextureType2D || root->_layers != 1 || root->_samples > 1 ||
+        !root->_mips || root->_mips > (mask ? 6u : 1u) ||
         root->_storage > MTLStorageModePrivate || root->_aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
         !(root->_imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || root->_format != t->_format ||
         w != root->_width || h != root->_height) {
@@ -2310,6 +2339,9 @@ static int vg_dbg_next_read(void) { return gDbgReads + 1; }
         return;
     }
     if (stage) {
+        if (_area.extent.width > w || _area.extent.height > h) {
+            return;
+        }
         w = _area.extent.width;
         h = _area.extent.height;
     }
@@ -2318,6 +2350,7 @@ static int vg_dbg_next_read(void) { return gDbgReads + 1; }
     if (!buf || !buf->_b.map || buf->_b.size < bytes) {
         return;
     }
+    memset(buf->_b.map, 0xa5, bytes);   // A skipped copy must not look like a transparent image.
     VkBufferImageCopy c = {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {(uint32_t)w, (uint32_t)h, 1}};
     [_owner barrier];
     gVk.vkCmdCopyImageToBuffer(_owner->_cb, root->_image, VK_IMAGE_LAYOUT_GENERAL, buf->_b.buffer, 1, &c);
@@ -2365,7 +2398,16 @@ static int vg_dbg_next_read(void) { return gDbgReads + 1; }
             ![_dbgPipes.lastObject hasPrefix:@"plane_image_stretch"] || !vg_debug_flag("tintstats") || chains++ >= 3) {
             return;
         }
-        [self tintStats:_tintInput stage:0];
+        const VkPipelineColorBlendAttachmentState *b = &_tintPipeline->_blend[0];
+        vglog("tintstretch cb %p pso%p la%x fetch%x wm%x blend%u rgb(%u,%u op%u) a(%u,%u op%u)%s",
+              _owner, _tintPipeline, _laMask, _tintPipeline->_fetchMask, b->colorWriteMask, b->blendEnable,
+              b->srcColorBlendFactor, b->dstColorBlendFactor, b->colorBlendOp, b->srcAlphaBlendFactor,
+              b->dstAlphaBlendFactor, b->alphaBlendOp, _tintPipeline->_stretchIDs.UTF8String ?: " untraced");
+        if (_ncolor > 1 && _colorTex[1] && _colorTex[1]->_image == _tintInput->_image) {
+            vglog("tintsource cb %p also bound as attachment 1", _owner);
+        } else {
+            [self tintStats:_tintInput stage:0];
+        }
     } else if (_tintInput->_image != _owner->_tintPrevious ||
                ![_dbgPipes.firstObject isEqual:step == 3 ? @"primitive_image_vertex+primitive_image_fragment"
                                                         : @"plane__vertex+filter_blur_fragment"] ||
