@@ -507,7 +507,10 @@ say "Auxiliary KC: rebuilding (a minute or two)"
 if [ $DRY = 0 ]; then
   # not a fixed /tmp name: anyone could have planted a symlink there for root to write through
   KLOG=$(mktemp /private/var/run/venera-kmutil.XXXXXX) || die "can't make a log file in /private/var/run"
-  kmutil create -n aux --volume-root / --allow-missing-kdk --kernel /System/Library/Kernels/kernel \
+  # Monterey has no --allow-missing-kdk option.
+  KDK=
+  kmutil help create 2>&1 | grep -q -- '--allow-missing-kdk' && KDK=--allow-missing-kdk
+  kmutil create -n aux --volume-root / ${KDK:+"$KDK"} --kernel /System/Library/Kernels/kernel \
     -B /System/Library/KernelCollections/BootKernelExtensions.kc \
     -S /System/Library/KernelCollections/SystemKernelExtensions.kc \
     --repository /Library/Extensions -A "$KC.venera-new" -z >"$KLOG" 2>&1 ||

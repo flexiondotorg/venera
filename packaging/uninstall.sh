@@ -152,7 +152,9 @@ if [ $DRY = 0 ]; then
   if ls -d /Library/Extensions/*.kext >/dev/null 2>&1; then
     say "Auxiliary KC: rebuilding from what is left in /Library/Extensions"
     KLOG=$(mktemp /private/var/run/venera-kmutil.XXXXXX) || KLOG=/dev/null   # not a fixed /tmp name (a planted symlink)
-    kmutil create -n aux --volume-root / --allow-missing-kdk --kernel /System/Library/Kernels/kernel \
+    KDK=
+    kmutil help create 2>&1 | grep -q -- '--allow-missing-kdk' && KDK=--allow-missing-kdk
+    kmutil create -n aux --volume-root / ${KDK:+"$KDK"} --kernel /System/Library/Kernels/kernel \
       -B /System/Library/KernelCollections/BootKernelExtensions.kc \
       -S /System/Library/KernelCollections/SystemKernelExtensions.kc \
       --repository /Library/Extensions -A "$KC.venera-new" -z >"$KLOG" 2>&1 &&
