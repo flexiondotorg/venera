@@ -111,6 +111,7 @@ typedef struct {
     uint32_t subChunk;       // 0: its own memory; else 1 + the chunk it was cut from (5d)
     uint32_t subClass, subOffset;
     BOOL addressable;           // made with VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT (gVk.bufferAddresses)
+    BOOL streamRead;            // non-cached coherent allocation and SSE4.1
     VkDeviceAddress address;    // its device address once asked for (vg_buffer_address), 0 before
 } vg_buffer;
 int vg_buffer_create(VkDeviceSize size, vg_buffer *out);

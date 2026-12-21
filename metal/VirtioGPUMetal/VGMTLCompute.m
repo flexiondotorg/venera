@@ -8,6 +8,7 @@
 // reads a 48-byte push-constant block (thread grid, thread base, threadgroup base, threadgroup grid) per region of
 // KernelDispatch::plan (full groups, then the partial tail of each dimension with its own local size).
 #include <os/lock.h>
+#include <smmintrin.h>
 extern os_unfair_lock gVgSurfaceSync;   // VGMTLTexture.m: surface sync state (round 21)
 #import "objects.h"
 #import <mach/mach_time.h>
@@ -1460,6 +1461,24 @@ static BOOL vg_surface_is_scanout(VGMTLTexture *t) {
 }
 @end
 
+// Read complete write-combined cache lines after the Vulkan fence. Keep the
+// streaming loads between fences and finish the stores before IOSurfaceUnlock.
+static __attribute__((target("sse4.1"))) void vg_read_lines(uint8_t *dst, const uint8_t *src, size_t bytes) {
+    _mm_mfence();
+    for (size_t i = 0; i < bytes; i += 64) {
+        __m128i *line = (__m128i *)(src + i);
+        __m128i a = _mm_stream_load_si128(line);
+        __m128i b = _mm_stream_load_si128(line + 1);
+        __m128i c = _mm_stream_load_si128(line + 2);
+        __m128i d = _mm_stream_load_si128(line + 3);
+        _mm_storeu_si128((__m128i *)(dst + i), a);
+        _mm_storeu_si128((__m128i *)(dst + i + 16), b);
+        _mm_storeu_si128((__m128i *)(dst + i + 32), c);
+        _mm_storeu_si128((__m128i *)(dst + i + 48), d);
+    }
+    _mm_mfence();
+}
+
 @implementation VGMTLCommandBuffer
 @synthesize device = _device, commandQueue = _commandQueue, label = _label;
 
@@ -1892,7 +1911,11 @@ static void vg_surface_debug(VGMTLTexture *t, const uint8_t *p) {
             if (dr[0] == 0 && dr[2] == (int32_t)t->_width) {   // whole rows: one copy
                 size_t off = (size_t)dr[1] * t->_surfaceBpr;
                 bytes = (size_t)(dr[3] - dr[1]) * t->_surfaceBpr;
-                memcpy(base + off, from + off, bytes);
+                if (write->staging.streamRead && (((uintptr_t)(from + off) | bytes) & 63) == 0) {
+                    vg_read_lines(base + off, from + off, bytes);
+                } else {
+                    memcpy(base + off, from + off, bytes);
+                }
             } else {
                 size_t rowBytes = (size_t)(dr[2] - dr[0]) * px;
                 for (int32_t y = dr[1]; y < dr[3]; y++) {

@@ -1,6 +1,7 @@
 // The plugin's Vulkan device: Mesa's Venus ICD (Contents/Resources/libvulkan_virtio.dylib, loaded directly, no
 // Vulkan loader) on the host's GPU, one VkDevice + queue + command pool per process, and host-visible buffers.
 #import "vg.h"
+#include <cpuid.h>
 #import <dlfcn.h>
 
 struct vg_vulkan gVk = {.lock = PTHREAD_MUTEX_INITIALIZER};
@@ -65,6 +66,16 @@ static uint32_t vg_host_memory_type(uint32_t bits) {
         }
     }
     return cached;
+}
+
+static BOOL vg_stream_read(uint32_t type) {
+    static dispatch_once_t once;
+    static BOOL supported;
+    dispatch_once(&once, ^{
+        unsigned a, b, c, d;
+        supported = __get_cpuid(1, &a, &b, &c, &d) && (c & bit_SSE4_1);
+    });
+    return supported && !(gVk.memory.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
 }
 
 static int vg_vulkan_init_locked(void) {
@@ -411,6 +422,7 @@ int vg_buffer_create(VkDeviceSize size, vg_buffer *out) {
                 out->subClass = cls;
                 out->subOffset = s.off;
                 out->addressable = gVk.bufferAddresses;
+                out->streamRead = vg_stream_read(gVk.hostMemoryType);
                 return 0;
             }
             pthread_mutex_lock(&gSubLock);
@@ -440,6 +452,7 @@ int vg_buffer_create(VkDeviceSize size, vg_buffer *out) {
     }
     out->size = size;
     out->addressable = gVk.bufferAddresses;
+    out->streamRead = vg_stream_read(type);
     return 0;
 }
 
