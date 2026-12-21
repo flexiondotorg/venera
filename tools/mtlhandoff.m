@@ -54,12 +54,20 @@ static int reader(id<MTLCommandQueue> q, id<MTLTexture> texture) {
     int failed = 0, frame = -1;
     for (int round = 0; round < Rounds; round++) @autoreleasepool {
         // Acknowledge after both reads. The producer cannot reuse this surface until then.
+        uint32_t oldSeed = IOSurfaceGetSeed(texture.iosurface);
         if (write(STDOUT_FILENO, "R", 1) != 1) return 2;
         frame += round < Rounds / 2 ? 1 : Burst;
         char token;
         if (round) {
             if (read(STDIN_FILENO, &token, 1) != 1 || token != 'S') return 2;
             struct pollfd done = {.fd = STDIN_FILENO, .events = POLLIN};
+            // On a single commit, target the seed change at IOSurfaceLock. A blit of
+            // the previous frame can otherwise finish after the entire write-back.
+            if (round < Rounds / 2) {
+                for (int i = 0; i < 250 && IOSurfaceGetSeed(texture.iosurface) == oldSeed; i++) {
+                    if (poll(&done, 1, 1) != 0) break;
+                }
+            }
             // Keep sampling while the producer is active. Each blit waits for its own GPU completion.
             do {
                 if (sample(q, texture, out, frame, "scheduled") < 0) return 2;
