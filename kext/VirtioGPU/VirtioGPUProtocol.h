@@ -311,10 +311,12 @@ struct CapsetVenus {
     uint32_t vkExtCommandSerializationSpecVersion;
     uint32_t vkMesaVenusProtocolSpecVersion;
     uint32_t supportsBlobID0;
+    uint32_t vkExtensionMask1[32];
     uint32_t allowVkWaitSyncs;
     uint32_t supportsMultipleTimelines;
     uint32_t useGuestVram;
 };
+static_assert(sizeof(CapsetVenus) == 160, "virgl_renderer_capset_venus");
 
 // struct virtio_gpu_config (device config space)
 struct Config {
