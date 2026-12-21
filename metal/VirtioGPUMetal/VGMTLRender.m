@@ -335,8 +335,13 @@ static VkShaderModule vg_module(NSData *spv);
             }
             for (uint32_t i = 0; i < _ncolor; i++) {   // green is alpha now: written when alpha is
                 if (la & (1u << i)) {
-                    VkColorComponentFlags m = blend[i].colorWriteMask & ~VK_COLOR_COMPONENT_G_BIT;
-                    blend[i].colorWriteMask = m | ((m & VK_COLOR_COMPONENT_A_BIT) ? VK_COLOR_COMPONENT_G_BIT : 0);
+                    // Vulkan blends green as RGB. Mask it when the alpha equation keeps the destination.
+                    VkPipelineColorBlendAttachmentState *b = &blend[i];
+                    BOOL keepAlpha = b->blendEnable && b->alphaBlendOp == VK_BLEND_OP_ADD &&
+                                     b->srcAlphaBlendFactor == VK_BLEND_FACTOR_ZERO &&
+                                     b->dstAlphaBlendFactor == VK_BLEND_FACTOR_ONE;
+                    VkColorComponentFlags m = b->colorWriteMask & ~VK_COLOR_COMPONENT_G_BIT;
+                    b->colorWriteMask = m | ((m & VK_COLOR_COMPONENT_A_BIT) && !keepAlpha ? VK_COLOR_COMPONENT_G_BIT : 0);
                 }
             }
         }
