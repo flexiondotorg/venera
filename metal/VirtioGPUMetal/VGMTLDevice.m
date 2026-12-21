@@ -293,10 +293,11 @@ id vg_compute_reflection(id<MTLFunction> fn);   // VGMTLReflection.m
     } else {
         vglog("  no -initLimits: table-served limits stay 0");
     }
-    // Sonoma looks up the default device through CoreGraphics with RTLD_NOLOAD after enumeration.
+    // Ventura and Sonoma need CoreGraphics loaded to select the default device after enumeration.
     // Keep it loaded for tools that explicitly request Metal, not for every process that probes us.
     const char *enable = getenv("VGMTL_ENABLE");
-    if (enable && enable[0] == '1' && NSProcessInfo.processInfo.operatingSystemVersion.majorVersion == 14) {
+    NSInteger major = NSProcessInfo.processInfo.operatingSystemVersion.majorVersion;
+    if (enable && enable[0] == '1' && (major == 13 || major == 14)) {
         static dispatch_once_t once;
         dispatch_once(&once, ^{
             if (!dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY | RTLD_LOCAL)) {
