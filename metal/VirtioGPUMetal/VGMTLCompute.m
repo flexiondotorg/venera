@@ -11,6 +11,7 @@
 #include <smmintrin.h>
 extern os_unfair_lock gVgSurfaceSync;   // VGMTLTexture.m: surface sync state (round 21)
 #import "objects.h"
+#import <CommonCrypto/CommonDigest.h>
 #import <mach/mach_time.h>
 #import <objc/runtime.h>
 
@@ -528,6 +529,7 @@ VkDescriptorSet vg_write_set(VGMTLCommandBuffer *cmd, VkDescriptorSetLayout dsl,
 @interface VGComputeVariant : NSObject {
 @public
     VkShaderModule module;
+    char tileSHA[2 * CC_SHA256_DIGEST_LENGTH + 1];
     VkDescriptorSetLayout dsl;
     VkPipelineLayout layout;
     vg_binding bindings[64];
@@ -608,6 +610,16 @@ VkDescriptorSet vg_write_set(VGMTLCommandBuffer *cmd, VkDescriptorSetLayout dsl,
             return nil;
         }
         v = [VGComputeVariant new];
+        if (vg_calltrace() && [_name isEqualToString:@"VTMTSComputeFunction"] && spv.length <= UINT32_MAX) {
+            const char *trace = getenv("VGMTL_TILETRACE");
+            if (trace && !strcmp(trace, "1") && !strcmp(getprogname(), "sips")) {
+                unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+                CC_SHA256(spv.bytes, (CC_LONG)spv.length, digest);
+                for (size_t i = 0; i < sizeof(digest); i++) {
+                    snprintf(v->tileSHA + 2 * i, 3, "%02x", digest[i]);
+                }
+            }
+        }
         v->pipelines = [NSMutableDictionary dictionary];
         v->nbindings = vg_spirv_bindings(spv, 0, v->bindings, 64, error);
         if (v->nbindings < 0) {
@@ -982,6 +994,8 @@ VkBuffer vg_vkbuffer(id<MTLBuffer> b) {
 @public
     VGMTLComputePipelineState *_pso;
     vg_stage_bindings _t;
+    VkDeviceSize _tileStart;
+    NSUInteger _tileBytes;   // Zero for setBuffer, NSUIntegerMax for a failed upload.
     NSUInteger _len[kVGMaxBufferSlots];   // each bound buffer's length (for a misaligned offset's copy)
     uint32_t _tg[kVGMaxThreadgroupSlots];
 }
@@ -1002,6 +1016,10 @@ VkBuffer vg_vkbuffer(id<MTLBuffer> b) {
     _t.buf[index] = vg_vkbuffer(buffer);
     _t.off[index] = offset;
     _len[index] = buffer.length;
+    if (!index) {
+        _tileStart = offset;
+        _tileBytes = 0;
+    }
     if (buffer) {
         [_owner->_keep addObject:buffer];
     }
@@ -1043,8 +1061,14 @@ VkBuffer vg_vkbuffer(id<MTLBuffer> b) {
     if (index >= kVGMaxBufferSlots) {
         return;
     }
+    if (!index) {
+        _tileBytes = NSUIntegerMax;
+    }
     if (![_owner upload:bytes length:length buffer:&_t.buf[index] offset:&_t.off[index]]) {
         [_owner fail:@"setBytes: no upload memory"];
+    } else if (!index && bytes && length) {
+        _tileStart = _t.off[0];
+        _tileBytes = length;
     }
     _len[index] = (NSUInteger)_t.off[index] + length;
 }
@@ -1073,17 +1097,24 @@ VkBuffer vg_vkbuffer(id<MTLBuffer> b) {
     if (_pso->_noop) {
         return;   // a [[stage_in]] kernel (see its pipeline)
     }
+    const vg_buffer *params = NULL;
     // Sequoia 24H326: check the source transform used to sample odd columns of a 4:2:2 image.
     if (vg_calltrace() && _t.buf[0] && [_pso->_name isEqualToString:@"VTMTSComputeFunction"]) {
         const vg_buffer *b = NULL;
         for (int i = 0; i < _owner->_narena; i++) {
             if (_owner->_arena[i].buffer == _t.buf[0]) {
                 b = &_owner->_arena[i];
+                if (_tileBytes && _tileStart <= _len[0] && _tileBytes == _len[0] - _tileStart) {
+                    params = b;
+                }
             }
         }
         for (id obj in _owner->_keep) {
             if ([obj isKindOfClass:[VGMTLBuffer class]] && ((VGMTLBuffer *)obj)->_b.buffer == _t.buf[0]) {
                 b = &((VGMTLBuffer *)obj)->_b;
+                if (!_tileBytes && !((VGMTLBuffer *)obj)->_host && _len[0] == ((VGMTLBuffer *)obj)->_length) {
+                    params = b;
+                }
             }
         }
         VkDeviceSize offset = _t.off[0];
@@ -1115,6 +1146,30 @@ VkBuffer vg_vkbuffer(id<MTLBuffer> b) {
     VkBuffer keepBuf = VK_NULL_HANDLE;
     VkDeviceSize keepOff = 0;
     BOOL moved = _pso->_stageIn && _pso->_stageInSlot < kVGMaxBufferSlots && _pso->_stageInBuffer < kVGMaxBufferSlots;
+    if (v->tileSHA[0] && !moved) {
+        VGMTLTexture *view = _t.tex[2], *root = view;
+        while (root && root->_parent) {
+            root = root->_parent;
+        }
+        VkDeviceSize off = _t.off[0];
+        vglog("tile cb %p sha256=%s tex2=%p %lux%lu root=%p %lux%lu surface=%u off=%llu length=%lu source=%s",
+              _owner, v->tileSHA, view, view ? view->_width : 0, view ? view->_height : 0, root,
+              root ? root->_width : 0, root ? root->_height : 0, root && root->_surface ? IOSurfaceGetID(root->_surface) : 0,
+              (unsigned long long)off, _len[0], !params ? "unknown" : _tileBytes ? "setBytes" : "setBuffer");
+        // Sequoia and Tahoe have the same destination header. Record only its encode-time values.
+        if (view && grid[0] == 128 && grid[1] == 256 && grid[2] == 1 &&
+            nominal[0] == 32 && nominal[1] == 32 && nominal[2] == 1 &&
+            params && params->map && off == _tileStart && off <= _len[0] && _len[0] <= params->size &&
+            (_len[0] - off == 512 || _len[0] - off == 1000)) {
+            uint32_t size[2];
+            int32_t xy[2];
+            memcpy(size, (const uint8_t *)params->map + off, sizeof(size));
+            memcpy(xy, (const uint8_t *)params->map + off + 8, sizeof(xy));
+            vglog("tile cb %p dst=%ux%u offset=%d,%d", _owner, size[0], size[1], xy[0], xy[1]);
+        } else {
+            vglog("tile cb %p dst=unavailable", _owner);
+        }
+    }
     if (moved) {
         keepBuf = _t.buf[_pso->_stageInSlot];
         keepOff = _t.off[_pso->_stageInSlot];
