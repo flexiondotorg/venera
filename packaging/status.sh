@@ -5,7 +5,11 @@ echo "Venera $(cat '/Library/Application Support/Venera/VERSION' 2>/dev/null || 
 echo "macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)); boot-args: $(nvram boot-args 2>/dev/null | cut -f2-)"
 echo
 echo "== kexts"
-kmutil showloaded 2>/dev/null | grep -E 'homelab\.VirtioGPU' | awk '{print "  " $6, $7}' || true
+if [ "$(sw_vers -buildVersion)" = 19H15 ]; then
+  kextstat
+else
+  kmutil showloaded 2>/dev/null
+fi | grep -E 'homelab\.VirtioGPU' | awk '{print "  " $6, $7}' || true
 G=/Library/GPUBundles/VirtioGPUMetal.bundle
 if [ -L "$G" ]; then
   echo "  Metal driver: $G -> $(readlink "$G")$([ -e "$G" ] || echo ' (MISSING)')"
@@ -16,7 +20,11 @@ else
 fi
 [ -d /System/Library/Extensions/VirtioGPUMetal.bundle ] && echo "  system-volume copy: yes (Safari's WebGL can load it)" ||
   echo "  system-volume copy: no (every app but Safari's WebGL)"
-echo "  authenticated root: $(csrutil authenticated-root status 2>/dev/null | grep -qi disabled && echo off || echo on)"
+if [ "$(sw_vers -buildVersion)" = 19H15 ]; then
+  echo "  authenticated root: not available on Catalina"
+else
+  echo "  authenticated root: $(csrutil authenticated-root status 2>/dev/null | grep -qi disabled && echo off || echo on)"
+fi
 [ -f /Library/LaunchDaemons/local.venera.finish.plist ] && echo "  install: finishes after the next restart (local.venera.finish)"
 launchctl print system/local.venera.watch >/dev/null 2>&1 && echo "  watcher: local.venera.watch loaded" ||
   echo "  watcher: not loaded"

@@ -53,6 +53,39 @@ if [ $AT_BOOT = 1 ]; then   # once only, whatever happens
   run rm -f /Library/LaunchDaemons/local.venera.remove.plist
 fi
 
+V="/Library/Application Support/Venera"
+CATALINA=0
+if [[ $(sw_vers -productVersion) = 10.15.* ]] || [ -f "$V/catalina.sha256" ]; then
+  [ "$(sw_vers -buildVersion):$(uname -r):$(uname -m)" = 19H15:19.6.0:x86_64 ] &&
+    [ $GRAPHICS_ONLY = 1 ] && [ ! -L "$V" ] && [ -f "$V/catalina.sha256" ] &&
+    [ ! -L "$V/catalina.sha256" ] && [ -O "$V/catalina.sha256" ] || die "not a recorded Catalina graphics installation"
+  CATALINA=1
+  NO_OC=1
+  BOOT=$(sysctl -n kern.bootargs) || die "cannot read the current boot arguments"
+  case "$BOOT" in *vgpuaccel*) die "remove vgpuaccel and reboot before removal" ;; esac
+  plutil -lint /usr/standalone/bootcaches.plist || die "invalid boot cache configuration"
+  # Compare the complete set. A partial record must not authorise removal of another kext.
+  files=()
+  for k in VirtioGPU VirtioGPUFramebuffer VirtioGPUAccel; do
+    [ ! -L "/Library/Extensions/$k.kext" ] || die "unexpected link: $k.kext"
+    files+=("/Library/Extensions/$k.kext/Contents/"{Info.plist,MacOS/"$k"})
+  done
+  hashes=$(shasum -a 256 "${files[@]}") || die "cannot read the installed kexts"
+  printf '%s\n' "$hashes" | cmp -s - "$V/catalina.sha256" || die "the installed kexts or installation record changed"
+  if [ $DRY = 0 ]; then
+    WORK=$(mktemp -d /private/var/tmp/venera-remove.XXXXXX) || die "cannot create a quarantine"
+    say "Catalina: retaining kexts, hashes and cache log in $WORK"
+    cp "$V/catalina.sha256" "$WORK/" &&
+      mv /Library/Extensions/VirtioGPU{,Framebuffer,Accel}.kext "$WORK/" &&
+      touch /Library/Extensions &&
+      kextcache -invalidate / -v 3 >"$WORK/cache.log" 2>&1 &&
+      kextcache -update-volume / -v 3 >>"$WORK/cache.log" 2>&1 ||
+      die "cache removal failed. Keep the Metal driver and restore the stopped guest set"
+    rm "$V/catalina.sha256" || die "cannot remove the Catalina installation record"
+  fi
+  say "Check the cache log and restore the private OpenCore and firmware separately."
+fi
+
 # ---- the app, the watcher, the Metal driver and its files ------------------------------------------------------------
 if [ $GRAPHICS_ONLY = 0 ]; then
   CUID=$(stat -f %u /dev/console)
@@ -71,7 +104,7 @@ if [ -f /Library/LaunchDaemons/local.venera.watch.plist ]; then
   [ $DRY = 1 ] || launchctl bootout system/local.venera.watch 2>/dev/null
   run rm -f /Library/LaunchDaemons/local.venera.watch.plist
 fi
-if [ -d /System/Library/Extensions/VirtioGPUMetal.bundle ]; then
+if [ $CATALINA = 0 ] && [ -d /System/Library/Extensions/VirtioGPUMetal.bundle ]; then
   if [ -x "/Library/Application Support/Venera/sysvol.sh" ] &&
     csrutil authenticated-root status 2>/dev/null | grep -qi disabled; then
     say "system volume: taking the driver out (a new snapshot, after the reboot)"
@@ -84,8 +117,8 @@ fi
 run rm -rf /Library/GPUBundles/VirtioGPUMetal.bundle /Library/GPUBundles/Venera
 # the Retina display override (Venera's, for QEMU's display)
 OVR=/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-4914
-[ -e "$OVR/DisplayProductID-1234" ] && run rm -f "$OVR/DisplayProductID-1234"
-[ -d "$OVR" ] && run rmdir "$OVR" 2>/dev/null
+[ $CATALINA = 0 ] && [ -e "$OVR/DisplayProductID-1234" ] && run rm -f "$OVR/DisplayProductID-1234"
+[ $CATALINA = 0 ] && [ -d "$OVR" ] && run rmdir "$OVR" 2>/dev/null
 for f in /Library/GPUBundles/VirtioGPUMetal-*; do [ -e "$f" ] && run rm -f "$f"; done
 # translated shaders (and WindowServer's display snapshots) every process kept, in its own cache folder
 # These folders are the users': root never walks one with rm (a user could swap a folder for a link mid-delete and
@@ -131,7 +164,6 @@ PL
   fi
   say "guest agent: local.venera.agent stops once this has finished"
 fi
-V="/Library/Application Support/Venera"
 if [ $GRAPHICS_ONLY = 1 ]; then
   run rm -rf "$V/release"
   run rm -f "$V"/{sysvol.sh,venera-watch.sh,uninstall.sh,status.sh,VERSION,TESTED_BUILD,NO_SYSVOL,watch-state,watch.log,finish-first}
@@ -143,6 +175,7 @@ else
 fi
 for r in $(pkgutil --pkgs 2>/dev/null | grep -E "$receipts"); do run pkgutil --forget "$r" >/dev/null; done
 
+if [ $CATALINA = 0 ]; then
 # ---- the Auxiliary KC ----------------------------------------------------------------------------------------------
 KC=/Library/KernelCollections/AuxiliaryKernelExtensions.kc
 for k in VirtioGPUFramebuffer VirtioGPUAccel; do
@@ -165,6 +198,7 @@ if [ $DRY = 0 ]; then
     say "Auxiliary KC: no third-party kexts left; removing it"
     rm -f "$KC"
   fi
+fi
 fi
 
 # ---- OpenCore ------------------------------------------------------------------------------------------------------
@@ -247,6 +281,13 @@ if [ $NO_OC = 0 ]; then
   fi
 fi
 
+if [ $CATALINA = 1 ] && [ $DRY = 0 ]; then
+  for path in /Library/Extensions/VirtioGPU{,Framebuffer,Accel}.kext /Library/GPUBundles/{Venera,VirtioGPUMetal.bundle} \
+    /Library/LaunchDaemons/local.venera.watch.plist; do
+    [ ! -e "$path" ] && [ ! -L "$path" ] || die "removal incomplete: $path"
+  done
+  if launchctl print system/local.venera.watch >/dev/null 2>&1; then die "watcher still loaded"; fi
+fi
 say ""
 if [ $AT_BOOT = 1 ] && [ $DRY = 0 ]; then
   say "Venera removed; restarting"

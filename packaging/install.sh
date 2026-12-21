@@ -171,8 +171,14 @@ fi
 [ "$(uname -m)" = x86_64 ] || die "x86_64 macOS only (this is $(uname -m))"
 VER=$(sw_vers -productVersion)
 BUILD=$(sw_vers -buildVersion)
+CATALINA=0
 case $VER in
 26.*) ;;
+10.15.*)
+  [ "$VER:$BUILD:$(uname -r)" = 10.15.7:19H15:19.6.0 ] && [ $GRAPHICS_ONLY = 1 ] &&
+    [ $FORCE = 1 ] && [ $NO_OC = 1 ] && [ $NO_SYSVOL = 1 ] && [ $SET_SECURITY = 0 ] && [ $FINISH = 0 ] ||
+    die "Catalina requires a verified 19H15 graphics build and --force --no-opencore --no-system-volume"
+  CATALINA=1 ;;
 *) [ $FORCE = 1 ] || die "macOS 26 (Tahoe) only; this is $VER ($BUILD). --force to try anyway" ;;
 esac
 [ "$BUILD" = 25G342 ] || warn "tested on macOS 26.7.3 (25G342); this is $VER ($BUILD). The Metal desktop checks the parts of
@@ -193,11 +199,12 @@ ARGS=$(nvram boot-args 2>/dev/null | cut -f2-)
 AMFI_OK=0
 case " $ARGS " in *" amfi_get_out_of_my_way=1 "*) AMFI_OK=1 ;; esac
 AUTHROOT_OFF=0
-csrutil authenticated-root status 2>/dev/null | grep -qi disabled && AUTHROOT_OFF=1
+[ $CATALINA = 0 ] && csrutil authenticated-root status 2>/dev/null | grep -qi disabled && AUTHROOT_OFF=1
 if [ $SET_SECURITY = 1 ] && [ $NO_SYSVOL = 0 ] && [ $AUTHROOT_OFF = 0 ]; then
   SIP_OK=0   # write the csr value with the authenticated-root bit
 fi
 if [ $SIP_OK = 0 ] || [ $AMFI_OK = 0 ]; then
+  [ $CATALINA = 0 ] || die "Catalina does not meet the existing SIP and AMFI requirements. No settings changed"
   if [ $SET_SECURITY = 1 ]; then
     [ $NO_OC = 1 ] && die "--set-security writes OpenCore's config.plist; it can't go with --no-opencore"
     say "security: will set csr-active-config $([ $NO_SYSVOL = 1 ] && echo 0x203 || echo 0xA03) and amfi_get_out_of_my_way=1 in OpenCore (effective at reboot)"
@@ -345,6 +352,8 @@ if [ $NO_OC = 0 ]; then
     say "OpenCore: VirtioGPU.kext$([ $VIDEO = 1 ] && echo ", VeneraVideo.kext")$([ $CONSOLE -ge 1 ] && echo ", VeneraConsole.kext")$([ $CONSOLE = 2 ] && echo ", VeneraBalloon.kext") enabled, boot-args \"${NEW# }\" (backup: $BACKUP)"
   fi
   cleanup
+elif [ $CATALINA = 1 ]; then
+  say "Catalina: all three kexts use /Library/Extensions. Do not inject the transport in OpenCore."
 else
   say "OpenCore: skipped (--no-opencore). Add payload/OpenCore/VirtioGPU.kext to Kernel > Add and vgpuaccel=$LEVEL"
   say "  to boot-args yourself (INSTALL.md)."
@@ -498,6 +507,43 @@ PLIST
   exit 0
 fi
 
+if [ $CATALINA = 1 ]; then
+  set -e
+  BOOT=$(sysctl -n kern.bootargs)
+  case "$BOOT" in *vgpuaccel*) die "remove vgpuaccel and reboot before staging" ;; esac
+  for path in "$V" /Library/GPUBundles/{Venera,VirtioGPUMetal.bundle} /Library/LaunchDaemons/local.venera.watch.plist \
+    /System/Library/Extensions/VirtioGPUMetal.bundle /Library/Extensions/VirtioGPU{,Framebuffer,Accel}.kext; do
+    [ ! -e "$path" ] && [ ! -L "$path" ] || die "not a clean guest: $path"
+  done
+  plutil -lint /usr/standalone/bootcaches.plist "$PAYLOAD/Support/local.venera.watch.plist"
+  codesign --verify --strict "$PAYLOAD/GPUBundles/VirtioGPUMetal.bundle"
+  if [ $DRY = 0 ]; then
+    WORK=$(mktemp -d /private/var/tmp/venera-link.XXXXXX)
+    say "Catalina: native link and cache logs in $WORK"
+    kextstat >"$WORK/loaded-before.txt"
+    if grep -q 'local\.homelab\.VirtioGPU' "$WORK/loaded-before.txt"; then die "Venera is already loaded"; fi
+    mkdir "$WORK/kexts" "$WORK/symbols"
+    ditto "$PAYLOAD/OpenCore/VirtioGPU.kext" "$WORK/kexts/VirtioGPU.kext"
+    for k in VirtioGPUFramebuffer VirtioGPUAccel; do
+      ditto "$PAYLOAD/Extensions/$k.kext" "$WORK/kexts/$k.kext"
+    done
+    chown -R root:wheel "$WORK/kexts"
+    chmod -R go-w "$WORK/kexts"
+    for k in VirtioGPU VirtioGPUFramebuffer VirtioGPUAccel; do
+      codesign --verify --strict "$WORK/kexts/$k.kext"
+      kextutil -n -t -c -arch x86_64 -r "$WORK/kexts" "$WORK/kexts/$k.kext" >"$WORK/$k.log" 2>&1 ||
+        die "no-load checks failed for $k: $WORK/$k.log"
+    done
+    kextcache -c "$WORK/prelinkedkernel" -arch x86_64 -K /System/Library/Kernels/kernel \
+      -t -v 3 -uncompressed -symbols "$WORK/symbols" -b local.homelab.VirtioGPU \
+      -b local.homelab.VirtioGPUFramebuffer -b local.homelab.VirtioGPUAccel \
+      /System/Library/Extensions /Library/Extensions "$WORK/kexts" >"$WORK/link.log" 2>&1
+    # kextcache can return success after omitting an extension that failed to link.
+    for k in VirtioGPU VirtioGPUFramebuffer VirtioGPUAccel; do
+      [ -s "$WORK/symbols/local.homelab.$k.sym" ] || die "missing $k in isolated link: $WORK/link.log"
+    done
+  fi
+else
 # ---- 3. the Auxiliary KC -------------------------------------------------------------------------------------------
 # a first install whose KC rebuild fails takes its kexts out again: left in /Library/Extensions, macOS adds them to
 # the KC by itself at the next boot, and an accelerator with no Metal driver in place leaves WindowServer failing at
@@ -537,6 +583,7 @@ if [ $DRY = 0 ]; then
   mv -f "$KC.venera-new" "$KC" || kc_die "couldn't replace $KC (SIP file system protection still on?)"
 fi
 say "Auxiliary KC: VirtioGPUFramebuffer and VirtioGPUAccel in"
+fi
 
 # ---- 4. the Metal driver -------------------------------------------------------------------------------------------
 # the kept copy lives under /Library/GPUBundles: WindowServer's sandbox maps code from there, not from $V
@@ -596,8 +643,8 @@ fi
 # Retina: macOS's display override for QEMU's display (vendor 0x4914 "RHT", product 0x1234) with scale-resolutions,
 # so the framebuffer's larger modes are offered at twice the pixels too (2560x1600 as "looks like 1280x800")
 OVR=/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-4914
-run mkdir -p "$OVR"
-if [ $DRY = 0 ]; then
+[ $CATALINA = 1 ] || run mkdir -p "$OVR"
+if [ $CATALINA = 0 ] && [ $DRY = 0 ]; then
   cat >"$OVR/DisplayProductID-1234" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -622,8 +669,32 @@ fi
 run cp "$PAYLOAD/Support/local.venera.watch.plist" /Library/LaunchDaemons/
 run chown root:wheel /Library/LaunchDaemons/local.venera.watch.plist
 run chmod 644 /Library/LaunchDaemons/local.venera.watch.plist
-[ $DRY = 1 ] || launchctl bootout system/local.venera.watch 2>/dev/null
+[ $DRY = 1 ] || [ $CATALINA = 1 ] || launchctl bootout system/local.venera.watch 2>/dev/null
 run launchctl bootstrap system /Library/LaunchDaemons/local.venera.watch.plist
+if [ $CATALINA = 1 ]; then
+  if [ $DRY = 1 ]; then
+    say "Catalina: would check the native link, install three kexts and update the boot cache"
+    exit 0
+  fi
+  # Publish the kexts only after Metal, its no-system-volume marker and the root watcher are in place.
+  launchctl print system/local.venera.watch >/dev/null
+  codesign --verify --strict "$K/VirtioGPUMetal.bundle"
+  files=()
+  for k in VirtioGPU VirtioGPUFramebuffer VirtioGPUAccel; do
+    ditto "$WORK/kexts/$k.kext" "/Library/Extensions/$k.kext"
+    codesign --verify --strict "/Library/Extensions/$k.kext"
+    files+=("/Library/Extensions/$k.kext/Contents/"{Info.plist,MacOS/"$k"})
+  done
+  shasum -a 256 "${files[@]}" >"$WORK/catalina.sha256"
+  install -o root -g wheel -m 600 "$WORK/catalina.sha256" "$V/catalina.sha256"
+  touch /Library/Extensions
+  kextcache -invalidate / -v 3 >"$WORK/cache.log" 2>&1 &&
+    kextcache -update-volume / -v 3 >>"$WORK/cache.log" 2>&1 ||
+    die "cache update failed: $WORK/cache.log. Restore the stopped guest set before booting"
+  say "Review $WORK/cache.log for rejected kexts or deferred updates before shutdown."
+  say "Catalina: staged all three kexts. Verify unarmed binding after reboot before setting vgpuaccel separately."
+  exit 0
+fi
 say "Metal driver: kept in $K; $SYSVOL; watcher local.venera.watch running"
 # The login screen's copy of each user's wallpaper (/var/db/Wallpapers/UUID, WallpaperAgent's export): one made from a
 # moving wallpaper before 0.1.10 is black (the driver passed only 64 of VideoToolbox's function constants, and its
