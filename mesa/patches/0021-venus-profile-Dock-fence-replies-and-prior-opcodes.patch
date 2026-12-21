@@ -1,0 +1,174 @@
+From: Martin Wimpress <code@wimpress.io>
+Date: Mon, 21 Dec 2026 22:55:46 +0000
+Subject: [PATCH] venus: profile Dock fence replies and prior ring opcodes
+
+Include synchronous Dock fence status replies in the existing login
+diagnostic with independent counters. Record the preceding outer
+opcode before reply-stream setup writes to the ring, and distinguish
+the acquired head from the first observed reply head. No new waits.
+
+Refs: WW-1045
+---
+diff --git a/src/virtio/vulkan/vn_ring.c b/src/virtio/vulkan/vn_ring.c
+--- a/src/virtio/vulkan/vn_ring.c
++++ b/src/virtio/vulkan/vn_ring.c
+@@ -202,8 +202,10 @@
+  * command itself. These are outer ring bytes, not GPU work. Observe only
+  * heads already acquired for the normal readiness and space checks. */
+ struct vn_login_submit_profile {
+-   uint32_t pending;
++   uint32_t pending, prior_head;
++   int32_t prior_opcode;
+    bool seen, idle, notify;
++   bool capture_prior, prior_valid;
+ };
+
+ struct vn_login_reply_profile {
+@@ -558,8 +560,26 @@
+    for (uint32_t i = 0; i < cs->buffer_count; i++) {
+       const struct vn_cs_encoder_buffer *buf = &cs->buffers[i];
+       cur_seqno = vn_ring_wait_space(ring, buf->committed_size);
+-      if (profile && !i)
++      if (profile && !i) {
+          profile->pending = ring->cur - cur_seqno;
++         /* Capture the first older outer opcode before writing reply setup.
++          * The head is already acquired, the renderer only reads these ring
++          * bytes, and the submission mutex excludes other guest writers. */
++         if (profile->capture_prior &&
++             profile->pending >= sizeof(profile->prior_opcode) &&
++             profile->pending <= ring->buffer_size) {
++            const uint8_t *buffer = ring->shared.buffer;
++            const uint32_t offset = cur_seqno & ring->buffer_mask;
++            const size_t first = MIN2(sizeof(profile->prior_opcode),
++                                      ring->buffer_size - offset);
++            memcpy(&profile->prior_opcode, buffer + offset, first);
++            if (first < sizeof(profile->prior_opcode))
++               memcpy((uint8_t *)&profile->prior_opcode + first, buffer,
++                      sizeof(profile->prior_opcode) - first);
++            profile->prior_head = cur_seqno;
++            profile->prior_valid = true;
++         }
++      }
+       vn_ring_write_buffer(ring, buf->base, buf->committed_size);
+    }
+
+@@ -825,7 +845,8 @@
+    if (type == VK_COMMAND_TYPE_vkCreateImage_EXT && !strcmp(name, "Dock"))
+       return "CreateImage";
+    if (type == VK_COMMAND_TYPE_vkGetFenceStatus_EXT &&
+-       getuid() == 501 && !strcmp(name, "iconservicesagent"))
++       (!strcmp(name, "Dock") ||
++        (!strcmp(name, "iconservicesagent") && getuid() == 501)))
+       return "GetFenceStatus";
+ #endif
+    return NULL;
+@@ -836,40 +857,52 @@
+                    const struct vn_login_reply_profile *p)
+ {
+    /* Atomic process totals are snapshots, not an ordered event stream.
+-    * Keep separate budgets for moderate and very slow replies. */
+-   static uint64_t count, slow, long_slow, summaries;
+-   static uint64_t prep_ns, lock_ns, submit_ns, reply_ns;
+-   static uint64_t older, setup, invalid;
++    * Keep separate totals and log budgets for the two command types. */
++   static struct vn_login_reply_totals {
++      uint64_t count, slow, long_slow, summaries;
++      uint64_t prep_ns, lock_ns, submit_ns, reply_ns;
++      uint64_t older, setup, invalid;
++   } stats[2];
++   struct vn_login_reply_totals *totals =
++      &stats[!strcmp(p->command, "GetFenceStatus")];
+    const uint64_t prep = p->before_lock_ns - p->start_ns;
+    const uint64_t lock = p->locked_ns - p->before_lock_ns;
+    const uint64_t send = p->sent_ns - p->locked_ns;
+    const uint64_t reply = p->completed_ns - p->sent_ns;
+    const uint64_t elapsed = prep + lock + send + reply;
+-   p_atomic_add(&prep_ns, prep);
+-   p_atomic_add(&lock_ns, lock);
+-   p_atomic_add(&submit_ns, send);
+-   p_atomic_add(&reply_ns, reply);
++   p_atomic_add(&totals->prep_ns, prep);
++   p_atomic_add(&totals->lock_ns, lock);
++   p_atomic_add(&totals->submit_ns, send);
++   p_atomic_add(&totals->reply_ns, reply);
+    if (p->invalid || !p->setup.seen || !p->submit.seen) {
+-      p_atomic_inc(&invalid);
++      p_atomic_inc(&totals->invalid);
+    } else {
+       if (p->initial_pending > p->own_bytes)
+-         p_atomic_inc(&older);
++         p_atomic_inc(&totals->older);
+       if (p->initial_pending > p->command_bytes)
+-         p_atomic_inc(&setup);
++         p_atomic_inc(&totals->setup);
+    }
+    bool emit = false;
+    if (elapsed >= 100000000)
+-      emit = p_atomic_inc_return(&long_slow) <= 16;
++      emit = p_atomic_inc_return(&totals->long_slow) <= 16;
+    else if (elapsed >= 4000000)
+-      emit = p_atomic_inc_return(&slow) <= 32;
+-   const uint64_t n = p_atomic_inc_return(&count);
++      emit = p_atomic_inc_return(&totals->slow) <= 32;
++   const uint64_t n = p_atomic_inc_return(&totals->count);
+    if (emit) {
++      /* prior: acquired head / outer opcode / valid / same initial head.
++       * A valid opcode describes the earlier observation only, unless the
++       * first reply observation still has that same head and older work. */
++      const bool prior_valid = p->setup.seen && p->setup.prior_valid &&
++         p->setup.pending == p->prior_tail - p->setup.prior_head;
++      const bool same_head = prior_valid && !p->invalid &&
++         p->initial_pending > p->own_bytes &&
++         p->target - p->initial_pending == p->setup.prior_head;
+       vn_profile_log("venus login %s #%" PRIu64 " ring %" PRIu64 " target %u: "
+                      "prep/lock/submit/reply %.3f/%.3f/%.3f/%.3f ms, "
+                      "pending %u/%u own/cmd %u/%u, "
+                      "older %.3f..%.3f setup %.3f..%.3f ms, changes %u gap %.3f ms, "
+                      "set pending/idle/notify/seen %u/%u/%u/%u "
+-                     "cmd %u/%u/%u/%u invalid %u",
++                     "cmd %u/%u/%u/%u invalid %u prior %u/%" PRId32 "/%u/%u",
+                      p->command, n, ring->id, p->target,
+                      prep / 1e6, lock / 1e6, send / 1e6, reply / 1e6,
+                      p->initial_pending, ring->buffer_size, p->own_bytes,
+@@ -883,22 +916,24 @@
+                      (unsigned)p->setup.notify, (unsigned)p->setup.seen,
+                      p->submit.pending, (unsigned)p->submit.idle,
+                      (unsigned)p->submit.notify, (unsigned)p->submit.seen,
+-                     (unsigned)p->invalid);
++                     (unsigned)p->invalid, p->setup.prior_head,
++                     p->setup.prior_opcode, (unsigned)prior_valid,
++                     (unsigned)same_head);
+    }
+    if ((n == 1 || (n <= 32 && !(n % 8)) || !(n % 4096)) &&
+-       p_atomic_inc_return(&summaries) <= 64) {
++       p_atomic_inc_return(&totals->summaries) <= 64) {
+       vn_profile_log("venus login %s totals #%" PRIu64 ": "
+                      "prep/lock/submit/reply %.3f/%.3f/%.3f/%.3f ms, "
+                      "4-100ms %" PRIu64 " >=100ms %" PRIu64
+                      " older pending %" PRIu64 " setup pending %" PRIu64
+                      " invalid %" PRIu64,
+-                     p->command, n, p_atomic_read(&prep_ns) / 1e6,
+-                     p_atomic_read(&lock_ns) / 1e6,
+-                     p_atomic_read(&submit_ns) / 1e6,
+-                     p_atomic_read(&reply_ns) / 1e6,
+-                     p_atomic_read(&slow), p_atomic_read(&long_slow),
+-                     p_atomic_read(&older), p_atomic_read(&setup),
+-                     p_atomic_read(&invalid));
++                     p->command, n, p_atomic_read(&totals->prep_ns) / 1e6,
++                     p_atomic_read(&totals->lock_ns) / 1e6,
++                     p_atomic_read(&totals->submit_ns) / 1e6,
++                     p_atomic_read(&totals->reply_ns) / 1e6,
++                     p_atomic_read(&totals->slow), p_atomic_read(&totals->long_slow),
++                     p_atomic_read(&totals->older), p_atomic_read(&totals->setup),
++                     p_atomic_read(&totals->invalid));
+    }
+ }
+
+@@ -916,6 +951,7 @@
+    if (command) {
+       diag = (struct vn_login_reply_profile){
+          .command = command, .start_ns = os_time_get_nano(),
++         .setup.capture_prior = true,
+       };
+       profile = &diag;
+    }
