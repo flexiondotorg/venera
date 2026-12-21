@@ -10,7 +10,6 @@
 #import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 #import <ImageIO/ImageIO.h>
-#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 static CGImageRef gradient(size_t w, size_t h) {
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
@@ -161,7 +160,7 @@ int main(int argc, char **argv) {
                                                    kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
             CGImageRef out = CGBitmapContextCreateImage(c);
             CGImageDestinationRef d = CGImageDestinationCreateWithURL(
-                (__bridge CFURLRef)[NSURL fileURLWithPath:@"/var/tmp/carender.png"], (__bridge CFStringRef)UTTypePNG.identifier, 1, NULL);
+                (__bridge CFURLRef)[NSURL fileURLWithPath:@"/var/tmp/carender.png"], CFSTR("public.png"), 1, NULL);
             CGImageDestinationAddImage(d, out, NULL);
             CGImageDestinationFinalize(d);
             CFRelease(d);

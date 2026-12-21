@@ -39,8 +39,8 @@ $CC -fobjc-arc -Wno-deprecated-declarations -framework Foundation -framework Met
 $CC -framework IOKit tools/smckeys.c -o build/smckeys
 $CC -fobjc-arc -framework Foundation -framework CoreGraphics tools/wininfo.m -o build/wininfo
 $CC -fobjc-arc -Wno-deprecated-declarations -framework Foundation -framework Metal -framework CoreImage tools/citest.m -o build/citest
-$CC -fobjc-arc -framework Foundation -framework Metal -framework QuartzCore -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers tools/carender.m -o build/carender
-$CC -fobjc-arc -framework Cocoa -framework Metal -framework QuartzCore -framework IOSurface -framework ImageIO -framework UniformTypeIdentifiers tools/mtlwindow.m -o build/mtlwindow
+$CC -fobjc-arc -framework Foundation -framework Metal -framework QuartzCore -framework CoreGraphics -framework ImageIO tools/carender.m -o build/carender
+$CC -fobjc-arc -framework Cocoa -framework Metal -framework QuartzCore -framework IOSurface -framework ImageIO tools/mtlwindow.m -o build/mtlwindow
 for s in compute render; do
   xcrun metal -target air64-apple-macos${MACOS_MIN:-26.0} -c tools/shaders/$s.metal -o build/$s.air && xcrun metallib build/$s.air -o build/$s.metallib
 done

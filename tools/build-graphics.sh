@@ -108,14 +108,19 @@ for binary in payload/{OpenCore,Extensions}/*.kext/Contents/MacOS/* "$bundle"/Co
   echo "$binary" >> ../../dist/imports.txt
   nm -um "$binary" >> ../../dist/imports.txt
 done
-if [[ $MACOS_MIN == 12.0 || $MACOS_MIN == 11.0 ]]; then
+if [[ $MACOS_MIN == 12.0 || $MACOS_MIN == 11.0 || $MACOS_MIN == 10.15 ]]; then
   grep -Fq '__ZN16IOAccelMemoryMap26_RESERVEDIOAccelMemoryMap0Ev' ../../dist/imports.txt
 fi
-if [[ $MACOS_MIN == 11.0 ]]; then
+if [[ $MACOS_MIN == 11.0 || $MACOS_MIN == 10.15 ]]; then
   grep -Fq '__ZN16IOAccelResource225_RESERVEDIOAccelResource0Ev' ../../dist/imports.txt
   grep -Fq '__ZN16IOAccelResource225_RESERVEDIOAccelResource1Ev' ../../dist/imports.txt
   grep -Fq '_kIOMasterPortDefault' ../../dist/imports.txt
   if grep -F '_kIOMainPortDefault' ../../dist/imports.txt; then exit 1; fi
+fi
+if [[ $MACOS_MIN == 10.15 ]]; then
+  grep -Fq '__ZN20IOAccelEventMachine229_RESERVEDIOAccelEventMachine0Ev' ../../dist/imports.txt
+  grep -Fq '__ZN22IOGraphicsAccelerator231_RESERVEDIOGraphicsAccelerator1Ev' ../../dist/imports.txt
+  shasum -a 256 ../obj/VirtioGPUAccel/vg_tahoe_fwd.h >> ../../dist/manifest.txt
 fi
 find . -type f -print0 | xargs -0 shasum -a 256 > ../SHA256SUMS
 mv ../SHA256SUMS .

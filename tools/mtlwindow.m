@@ -9,7 +9,6 @@
 #import <Metal/Metal.h>
 #import <ImageIO/ImageIO.h>
 #import <QuartzCore/CAMetalLayer.h>
-#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <stdatomic.h>
 
 static id<MTLDevice> dev;
@@ -74,7 +73,7 @@ static void frame(void) {
                 CGImageRef img = ctx ? CGBitmapContextCreateImage(ctx) : NULL;
                 CGImageDestinationRef dst = img ? CGImageDestinationCreateWithURL(
                     (__bridge CFURLRef)[NSURL fileURLWithPath:@"/var/tmp/vgframe.png"],
-                    (__bridge CFStringRef)UTTypePNG.identifier, 1, NULL) : NULL;
+                    CFSTR("public.png"), 1, NULL) : NULL;
                 if (dst) {
                     CGImageDestinationAddImage(dst, img, NULL);
                     CGImageDestinationFinalize(dst);

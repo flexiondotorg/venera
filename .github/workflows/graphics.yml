@@ -18,6 +18,8 @@ jobs:
             suffix: -monterey
           - target: '11.0'
             suffix: -big-sur
+          - target: '10.15'
+            suffix: -catalina
     runs-on: macos-15
     env:
       MACOS_MIN: ${{ matrix.target }}

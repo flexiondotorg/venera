@@ -30,6 +30,10 @@ for NAME in VirtioGPU VirtioGPUFramebuffer VirtioGPUAccel VeneraVideo VeneraCons
   OUT=build/$NAME.kext
   OBJ=build/obj/$NAME
   mkdir -p $OBJ "$OUT/Contents/MacOS"
+  if [[ $NAME == VirtioGPUAccel && ${MACOS_MIN:-} == 10.15 ]]; then
+    python3 tools/catalina-fwd.py < vendor/nullmoth/accel/vg_tahoe_fwd.h > "$OBJ/vg_tahoe_fwd.h"
+    EXTRA=(-DNM_ERA=1015 -I"$OBJ" "${EXTRA[@]}")
+  fi
   SRCS=($SRC/*.cpp)
   [[ $NAME == VeneraConsole || $NAME == VeneraBalloon ]] && SRCS+=(kext/VirtioGPU/VirtioPCI.cpp)   # the virtio-pci transport, shared
   for f in $SRCS; do
