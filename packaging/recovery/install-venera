@@ -85,7 +85,7 @@ if [ $AUTO = 1 ]; then
     case "$USED" in *" $d "*) continue ;; esac
     [ "$(info "$d" "Read-Only Media")" = Yes ] && continue
     b=$(set -o pipefail; diskutil info -plist "$d" | plutil -extract TotalSize xml1 -o - - |
-      xmllint --xpath 'string(/plist/integer)' -) || continue
+      awk -F '[<>]' '$2 == "integer" {print $3}') || continue
     [ "${b:-0}" -ge 30000000000 ] 2>/dev/null || continue
     CANDS="$CANDS $d"
   done
@@ -119,7 +119,7 @@ done
 state() {   # what is on volume $1: an installed macOS (its version), or none yet
   local p="/Volumes/$1/System/Library/CoreServices/SystemVersion.plist" version
   if [ -f "$p" ]; then
-    version=$(plutil -extract ProductVersion xml1 -o - "$p" | xmllint --xpath 'string(/plist/string)' -)
+    version=$(/usr/libexec/PlistBuddy -c 'Print :ProductVersion' "$p")
     echo "macOS ${version:-version unknown}"
   else echo "no macOS yet: macOS installs onto it, with Venera"; fi
 }
