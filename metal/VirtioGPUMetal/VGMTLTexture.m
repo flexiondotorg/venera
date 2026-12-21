@@ -1420,6 +1420,16 @@ id<MTLSamplerState> vg_new_sampler(id<MTLDevice> device, MTLSamplerDescriptor *d
     s->_dbgU = sci.addressModeU;
     s->_dbgV = sci.addressModeV;
     s->_dbgPixel = sci.unnormalizedCoordinates;
+    if (!strcmp(getprogname(), "sips") && vg_calltrace() && !strcmp(getenv("VGMTL_TILETRACE") ?: "", "1")) {
+        s->_tileMin = d.minFilter;
+        s->_tileMag = d.magFilter;
+        s->_tileMip = d.mipFilter;
+        s->_tileS = d.sAddressMode;
+        s->_tileT = d.tAddressMode;
+        s->_tileR = d.rAddressMode;
+        s->_tileW = sci.addressModeW;
+        s->_tileValid = 1;
+    }
     if (gVk.vkCreateSampler(gVk.device, &sci, NULL, &s->_sampler) != VK_SUCCESS) {
         return nil;
     }

@@ -148,6 +148,7 @@ VGMTLTexture *vg_new_zero_color_texture(id<MTLDevice> device, MTLTextureDescript
     VkSampler _sampler;
     id<MTLDevice> _dev;
     uint8_t _dbgMin, _dbgMag, _dbgMip, _dbgU, _dbgV, _dbgPixel, _dbgStaticPixel;
+    uint8_t _tileMin, _tileMag, _tileMip, _tileS, _tileT, _tileR, _tileW, _tileValid;
 }
 @property(readonly) id<MTLDevice> device;
 @property(readonly) NSString *label;

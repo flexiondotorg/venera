@@ -1175,6 +1175,38 @@ VkBuffer vg_vkbuffer(id<MTLBuffer> b) {
             memcpy(size, (const uint8_t *)params->map + off, sizeof(size));
             memcpy(xy, (const uint8_t *)params->map + off + 8, sizeof(xy));
             vglog("tile cb %p dst=%ux%u offset=%d,%d", _owner, size[0], size[1], xy[0], xy[1]);
+            // Only this Tahoe 422f module has the verified source layout and sampler pairing.
+            if (!_tileBytes && !off && _len[0] == 1000 &&
+                !strcmp(v->tileSHA, "7370706eb4426c9dbb81200f9449e2bd7fda3931697a0b9d9ab31469a511bbd2")) {
+                float f[6] = {0};
+                memcpy(f, (const uint8_t *)params->map + off + 56, 2 * sizeof(float));
+                memcpy(f + 2, (const uint8_t *)params->map + off + 80, 4 * sizeof(float));
+                vglog("tile cb %p b0 txTy=%a,%a sxSy=%a,%a oxOy=%a,%a", _owner, f[0], f[1], f[2], f[3], f[4], f[5]);
+                for (int i = 0; i < 6; i++) {
+                    ((volatile float *)f)[i] = 0;
+                }
+                for (int i = 0; i < v->nbindings; i++) {
+                    vg_binding b = v->bindings[i];
+                    if (b.type != VK_DESCRIPTOR_TYPE_SAMPLER || b.binding != kVGSamplerBase + 1) {
+                        continue;
+                    }
+                    // Match vg_write_set: a fixed sampler takes precedence over the app's slot 1.
+                    VGMTLSamplerState *s = b.fixed ? vg_debug_fixed_sampler(b.fixed) : _t.smp[1];
+                    const char *source = b.fixed ? "fixed" : "app1";
+                    if (!b.fixed && !s) {
+                        vglog("tile cb %p b161=dummy metal=none vkNorm=1 vkMinMagMip=1,1,0 vkUVW=2,2,2", _owner);
+                    } else if (![s isKindOfClass:[VGMTLSamplerState class]] || !s->_tileValid) {
+                        vglog("tile cb %p b161=%s unavailable", _owner, source);
+                    } else {
+                        vglog("tile cb %p b161=%s metalNorm=%u metalMinMagMip=%u,%u,%u metalSTR=%u,%u,%u "
+                              "vkNorm=%u vkMinMagMip=%u,%u,%u vkUVW=%u,%u,%u",
+                              _owner, source, !(b.fixed ? s->_dbgStaticPixel : s->_dbgPixel),
+                              s->_tileMin, s->_tileMag, s->_tileMip, s->_tileS, s->_tileT, s->_tileR,
+                              !s->_dbgPixel, s->_dbgMin, s->_dbgMag, s->_dbgMip, s->_dbgU, s->_dbgV, s->_tileW);
+                    }
+                    break;
+                }
+            }
         } else {
             vglog("tile cb %p dst=unavailable", _owner);
         }
