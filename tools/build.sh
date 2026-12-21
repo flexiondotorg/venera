@@ -23,6 +23,8 @@ for NAME in VirtioGPU VirtioGPUFramebuffer VirtioGPUAccel VeneraVideo VeneraCons
   SRC=kext/$NAME
   EXTRA=()
   [[ $NAME == VirtioGPUAccel ]] && EXTRA=(-DNM_TAHOE -Ivendor/nullmoth/accel -Ivendor/nullmoth/accel/re -Ivendor/nullmoth/accel/iofam -Ivendor/nullmoth/agdc)
+  # Monterey still uses a reserved entry at IOAccelMemoryMap slot 50.
+  [[ $NAME == VirtioGPUAccel && ${MACOS_MIN:-} == 12.0 ]] && EXTRA+=(-DNM_ERA=1200)
   OUT=build/$NAME.kext
   OBJ=build/obj/$NAME
   mkdir -p $OBJ "$OUT/Contents/MacOS"

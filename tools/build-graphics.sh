@@ -8,8 +8,7 @@ work=$(mktemp -d "$RUNNER_TEMP/graphics.XXXXXX")
 export MESA_DIR="$work/mesa" MESA_TARBALL="$work/mesa-$MESA_VERSION.tar.xz"
 export MESA="$MESA_DIR" NVSRC="$work/nvidia-macos-driver"
 export RUSTUP_TOOLCHAIN="$TRANSLATOR_RUSTC" CARGO_HOME="$work/cargo"
-# Compile the complete kit for Ventura. Loadability still depends on each guest's kernel and private frameworks.
-export MACOS_MIN=13.0
+export MACOS_MIN=${MACOS_MIN:-13.0}
 
 curl -fsSL --retry 3 "$MESA_URL" -o "$MESA_TARBALL"
 echo "$MESA_SHA256  $MESA_TARBALL" | shasum -a 256 -c -
@@ -109,7 +108,10 @@ for binary in payload/{OpenCore,Extensions}/*.kext/Contents/MacOS/* "$bundle"/Co
   echo "$binary" >> ../../dist/imports.txt
   nm -um "$binary" >> ../../dist/imports.txt
 done
+if [[ $MACOS_MIN == 12.0 ]]; then
+  grep -Fq '__ZN16IOAccelMemoryMap26_RESERVEDIOAccelMemoryMap0Ev' ../../dist/imports.txt
+fi
 find . -type f -print0 | xargs -0 shasum -a 256 > ../SHA256SUMS
 mv ../SHA256SUMS .
 shasum -a 256 -c SHA256SUMS
-COPYFILE_DISABLE=1 tar -czf "../../dist/Venera-graphics-$GITHUB_SHA.tar.gz" -C .. Venera-graphics
+COPYFILE_DISABLE=1 tar -czf "../../dist/Venera-graphics-$GITHUB_SHA${ARCHIVE_SUFFIX:-}.tar.gz" -C .. Venera-graphics
