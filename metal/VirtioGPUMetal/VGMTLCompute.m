@@ -1318,6 +1318,47 @@ static VGMTLTexture *vg_blit_texture(VGMTLCommandBuffer *cmd, id<MTLTexture> t, 
 static VkImageSubresourceLayers vg_layers(VGMTLTexture *t, NSUInteger slice, NSUInteger level) {
     return (VkImageSubresourceLayers){t->_aspect & ~VK_IMAGE_ASPECT_STENCIL_BIT, (uint32_t)level, (uint32_t)slice, 1};
 }
+
+// OpenGL resolves stencil via a 4x R8Uint texture. Vulkan cannot copy multisampled images to or from a buffer.
+static id<MTLComputePipelineState> vg_pack_stencil;
+static id<MTLRenderPipelineState> vg_unpack_stencil;
+static void vg_stencil_pipelines(id<MTLDevice> dev) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *source = @"#include <metal_stdlib>\n"
+                            "using namespace metal;\n"
+                            "kernel void packMS(texture2d_ms<uint> t [[texture(0)]], device uint *b [[buffer(0)]],\n"
+                            "                   uint2 p [[thread_position_in_grid]]) {\n"
+                            "    b[p.y*t.get_width()+p.x] = t.read(p,0).x | (t.read(p,1).x<<8) |\n"
+                            "                              (t.read(p,2).x<<16) | (t.read(p,3).x<<24);\n"
+                            "}\n"
+                            "vertex float4 coverMS(uint i [[vertex_id]]) { return float4(i==1?3:-1,i==2?3:-1,0,1); }\n"
+                            "fragment uint unpackMS(float4 p [[position]], uint s [[sample_id]],\n"
+                            "                       device const uint *b [[buffer(0)]], constant uint &w [[buffer(1)]]) {\n"
+                            "    return (b[uint(p.y)*w+uint(p.x)]>>(s*8))&255;\n"
+                            "}\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:source options:[MTLCompileOptions new] error:&err];
+        if (lib) {
+            vg_pack_stencil = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"packMS"] error:&err];
+            MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+            d.vertexFunction = [lib newFunctionWithName:@"coverMS"];
+            d.fragmentFunction = [lib newFunctionWithName:@"unpackMS"];
+            d.rasterSampleCount = 4;
+            d.colorAttachments[0].pixelFormat = MTLPixelFormatR8Uint;
+            vg_unpack_stencil = [dev newRenderPipelineStateWithDescriptor:d error:&err];
+        }
+        if (!vg_pack_stencil || !vg_unpack_stencil) {
+            vglog("4x stencil transfer: %s", err.localizedDescription.UTF8String ?: "missing pipeline");
+        }
+    });
+}
+
+static BOOL vg_packed_ms4(VGMTLTexture *t, MTLOrigin origin, MTLSize size, NSUInteger bpr) {
+    return t.textureType == MTLTextureType2DMultisample && t.sampleCount == 4 && !origin.x && !origin.y &&
+           size.width == t.width && size.height == t.height && bpr == 4 * size.width;
+}
+
 - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl
            sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)size toBuffer:(id<MTLBuffer>)dst
       destinationOffset:(NSUInteger)doff destinationBytesPerRow:(NSUInteger)bpr
@@ -1330,6 +1371,22 @@ static VkImageSubresourceLayers vg_layers(VGMTLTexture *t, NSUInteger slice, NSU
         return;
     }
     [_owner->_keep addObject:dst];
+    if ((opt & MTLBlitOptionStencilFromDepthStencil) && s->_pixelFormat == MTLPixelFormatDepth32Float_Stencil8 &&
+        vg_packed_ms4(s, so, size, bpr)) {
+        vg_stencil_pipelines(self.device);
+        id<MTLTexture> stencil = [s newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8];
+        if (!stencil || !vg_pack_stencil) {
+            [_owner fail:@"cannot pack 4x stencil samples"];
+            return;
+        }
+        id<MTLComputeCommandEncoder> ce = [_owner computeCommandEncoder];
+        [ce setComputePipelineState:vg_pack_stencil];
+        [ce setTexture:stencil atIndex:0];
+        [ce setBuffer:dst offset:doff atIndex:0];
+        [ce dispatchThreads:size threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [ce endEncoding];
+        return;
+    }
     VkBufferImageCopy r = {doff, (uint32_t)(bpr / bpp), bpr ? (uint32_t)(bpi / bpr) : 0, vg_layers(s, ss, sl),
                            {(int32_t)so.x, (int32_t)so.y, (int32_t)so.z},
                            {(uint32_t)size.width, (uint32_t)size.height, (uint32_t)MAX(size.depth, 1u)}};
@@ -1359,9 +1416,31 @@ static VkImageSubresourceLayers vg_layers(VGMTLTexture *t, NSUInteger slice, NSU
         return;
     }
     [_owner->_keep addObject:src];
+    if (d->_pixelFormat == MTLPixelFormatR8Uint && vg_packed_ms4(d, dorg, size, bpr)) {
+        vg_stencil_pipelines(self.device);
+        if (!vg_unpack_stencil) {
+            [_owner fail:@"cannot unpack 4x stencil samples"];
+            return;
+        }
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = d;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> re = [_owner renderCommandEncoderWithDescriptor:rp];
+        [re setRenderPipelineState:vg_unpack_stencil];
+        [re setFragmentBuffer:src offset:soff atIndex:0];
+        uint32_t width = (uint32_t)size.width;
+        [re setFragmentBytes:&width length:sizeof(width) atIndex:1];
+        [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [re endEncoding];
+        return;
+    }
     VkBufferImageCopy r = {soff, (uint32_t)(bpr / bpp), bpr ? (uint32_t)(bpi / bpr) : 0, vg_layers(d, ds, dl),
                            {(int32_t)dorg.x, (int32_t)dorg.y, (int32_t)dorg.z},
                            {(uint32_t)size.width, (uint32_t)size.height, (uint32_t)MAX(size.depth, 1u)}};
+    if (opt & MTLBlitOptionStencilFromDepthStencil) {
+        r.imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+        r.bufferRowLength = (uint32_t)bpr;   // one byte per resolved sample, not the combined format's stride
+    }
     gVk.vkCmdCopyBufferToImage(_owner->_cb, s, d->_image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
     [_owner barrier];
 }
