@@ -172,6 +172,7 @@ id<MTLDynamicLibrary> vg_new_dynamic_library(id<MTLLibrary> lib, NSError **error
 void vg_library_set_dylibs(id<MTLLibrary> lib, NSArray *dylibs);
 
 // The translator (NV's metal2vulkan wrapper, Contents/Resources/libnvmtl_translate.dylib) and Apple's LLVM.
+BOOL vg_gpucompiler_paths(const char **llvmPath, const char **glPath);   // paired versions, glPath optional
 NSString *vg_air_to_text(NSData *air);   // AIR bitcode -> LLVM IR text, nil on failure
 // fc: function-constant values (index -> bytes) the module is specialized with first; nil or empty for none.
 NSData *vg_translate(NSString *ll, const char *stage, NSDictionary<NSNumber *, NSData *> *fc, const uint32_t *tgLengths,

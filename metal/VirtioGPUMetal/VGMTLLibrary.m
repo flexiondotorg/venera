@@ -4,12 +4,52 @@
 // the !air.kernel / !air.vertex / !air.fragment metadata.
 #import "vg.h"
 #import <dlfcn.h>
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
 #import "vg_opaque_ir.h"
 #import "vg_frontface_ir.h"
 #import <objc/message.h>
 #import <objc/runtime.h>
 
 // ---- Apple's LLVM ----------------------------------------------------------------------------------------------
+
+BOOL vg_gpucompiler_paths(const char **llvmPath, const char **glPath) {
+    static dispatch_once_t once;
+    static char llvm[256], gl[256];
+    dispatch_once(&once, ^{
+        char version[32];
+        const char *current = "/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/Current";
+        ssize_t n = readlink(current, version, sizeof(version) - 1);
+        if (n < 0) {
+            // Preserve the original pair if a sandbox cannot read Current.
+            vglog("GPUCompiler: cannot read Current (%s), trying 32023", strerror(errno));
+            strcpy(version, "32023");
+        } else {
+            version[n] = '\0';
+            if (!n || n == (ssize_t)(sizeof(version) - 1) || strspn(version, "0123456789") != (size_t)n) {
+                vglog("GPUCompiler: unexpected Current version '%s'", version);
+                return;
+            }
+        }
+        // The files themselves can live only in the dyld cache. Resolve the
+        // directory symlink, not the library files, and keep the versions paired.
+        snprintf(llvm, sizeof(llvm),
+                 "/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/%s/Libraries/libLLVM.dylib", version);
+        snprintf(gl, sizeof(gl),
+                 "/System/Library/Extensions/AppleMetalOpenGLRenderer.bundle/Contents/PlugIns/libGLDPlugin%s.dylib", version);
+        vglog("GPUCompiler: using version %s", version);
+    });
+    if (!llvm[0]) {
+        return NO;
+    }
+    *llvmPath = llvm;
+    if (glPath) {
+        *glPath = gl;
+    }
+    return YES;
+}
 
 static void *(*pLLVMContextCreate)(void);
 static void (*pLLVMContextDispose)(void *);
@@ -24,7 +64,10 @@ static BOOL vg_llvm_ready(void) {
     static dispatch_once_t once;
     static BOOL ready;
     dispatch_once(&once, ^{
-        const char *path = "/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/32023/Libraries/libLLVM.dylib";
+        const char *path;
+        if (!vg_gpucompiler_paths(&path, NULL)) {
+            return;
+        }
         void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
         if (!h) {
             vglog("library: no LLVM: %s", dlerror());

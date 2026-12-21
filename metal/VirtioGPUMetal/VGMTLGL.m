@@ -14,9 +14,6 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 
-#define VG_GL_LLVM "/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/32023/Libraries/libLLVM.dylib"
-#define VG_GL_PLUGIN "/System/Library/Extensions/AppleMetalOpenGLRenderer.bundle/Contents/PlugIns/libGLDPlugin32023.dylib"
-
 id<MTLFunction> vg_function_from_ll(id<MTLDevice> device, NSString *ll, NSString *stage, NSString *name);
 
 typedef void *(*vg_gl_gen_fn)(void *, const void *, size_t, void *, size_t, void **, size_t *);
@@ -37,8 +34,14 @@ static BOOL vg_gl_ready(void) {
     static dispatch_once_t once;
     static BOOL ready;
     dispatch_once(&once, ^{
-      void *llvm = dlopen(VG_GL_LLVM, RTLD_NOW | RTLD_LOCAL);
-      void *plug = llvm ? dlopen(VG_GL_PLUGIN, RTLD_NOW | RTLD_LOCAL) : NULL;
+      const char *llvmPath, *glPath;
+      if (!vg_gpucompiler_paths(&llvmPath, &glPath)) {
+          gGLWhy = @"GL lowering unavailable: GPUCompiler version not resolved";
+          vglog("GL: %s", gGLWhy.UTF8String);
+          return;
+      }
+      void *llvm = dlopen(llvmPath, RTLD_NOW | RTLD_LOCAL);
+      void *plug = llvm ? dlopen(glPath, RTLD_NOW | RTLD_LOCAL) : NULL;
       if (!llvm || !plug) {
           const char *e = dlerror();
           gGLWhy = [NSString stringWithFormat:@"GL lowering unavailable: %s", e ?: "dlopen failed"];
@@ -56,13 +59,13 @@ static BOOL vg_gl_ready(void) {
       gGL.gen = (vg_gl_gen_fn)dlsym(plug, "oglCodeGenServiceGenerateIRWithPluginDataAndPluginReturnData");
       if (!gGL.ctx_create || !gGL.ctx_dispose || !gGL.mod_dispose || !gGL.write_bc || !gGL.buf_start || !gGL.buf_size ||
           !gGL.buf_dispose || !init || !gGL.gen) {
-          gGLWhy = @"GL lowering unavailable: a symbol is missing from libLLVM 32023 or libGLDPlugin32023";
+          gGLWhy = @"GL lowering unavailable: a symbol is missing from the paired libLLVM or libGLDPlugin";
           vglog("GL: %s", gGLWhy.UTF8String);
           return;
       }
       init();
       ready = YES;
-      vglog("GL: in-process lowering ready (libGLDPlugin32023 + GPUCompiler 32023 libLLVM)");
+      vglog("GL: in-process lowering ready (%s + %s)", glPath, llvmPath);
     });
     return ready;
 }
