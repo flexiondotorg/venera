@@ -1,0 +1,66 @@
+Venera's change to NullMoth's metal2vulkan translator (LGPL-3.0-or-later, packaging/UPSTREAM's TRANSLATOR_COMMIT):
+keep buffer metadata when inlining nested helpers. Each round renames the previous round's parameter proxies as
+locals. Copy their buffer metadata too, or a helper that reads a float4 from a byte buffer loads it through a
+uint pointer instead. This rejected the Core Image Lanczos kernel on Sonoma.
+
+--- a/translator/translator/src/native/ir/ordinary_inline/mod.rs
++++ b/translator/translator/src/native/ir/ordinary_inline/mod.rs
+@@ -570,10 +570,9 @@
+                     typed.insts.splice(0..0, parameter_bindings);
+-                    for (parameter, _) in &helper.params {
+-                        let Some(proxy) = local_rename.get(parameter) else {
+-                            continue;
+-                        };
+-                        if source_raw_buffers.contains(&(helper.name.clone(), parameter.clone())) {
++                    // Earlier rounds left inlined buffer parameters as locals in this helper.
++                    for (parameter, proxy) in &local_rename {
++                        let key = (helper.name.clone(), parameter.clone());
++                        if source_raw_buffers.contains(&key) {
+                             cloned_raw_buffers.push((caller_name.clone(), proxy.clone()));
+                         }
+-                        if source_data_buffers.contains(&(helper.name.clone(), parameter.clone())) {
++                        if source_data_buffers.contains(&key) {
+                             cloned_data_buffers.push((caller_name.clone(), proxy.clone()));
+--- a/translator/translator/src/native/tests/buffers.rs
++++ b/translator/translator/src/native/tests/buffers.rs
+@@ -3995,2 +3995,40 @@
+ #[test]
++fn native_inline_raw_buffer_survives_nested_helpers() {
++    let ll = r#"
++target triple = "air64-apple-macosx14.0.0"
++%Rows = type { [4 x <4 x float>] }
++
++define void @k(ptr addrspace(2) %bytes, ptr addrspace(1) %out) {
++entry:
++  %offset = getelementptr i8, ptr addrspace(2) %bytes, i64 80
++  %v = call fastcc <4 x float> @forward(ptr addrspace(2) %offset)
++  store <4 x float> %v, ptr addrspace(1) %out, align 16
++  ret void
++}
++
++define internal fastcc <4 x float> @forward(ptr addrspace(2) %p) {
++entry:
++  %v = call fastcc <4 x float> @read_row(ptr addrspace(2) %p)
++  ret <4 x float> %v
++}
++
++define internal fastcc <4 x float> @read_row(ptr addrspace(2) %rows) {
++entry:
++  %row = getelementptr inbounds %Rows, ptr addrspace(2) %rows, i64 0, i32 0, i64 1
++  %v = load <4 x float>, ptr addrspace(2) %row, align 16
++  ret <4 x float> %v
++}
++
++!air.kernel = !{!0}
++!0 = !{ptr @k, !1, !2}
++!1 = !{}
++!2 = !{!3, !4}
++!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"bytes"}
++!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}
++"#;
++    crate::translate_native_no_retry_constructed_with_options(ll, Stage::Kernel, Default::default())
++        .expect("read a vector through a forwarded byte buffer");
++}
++
++#[test]
+ fn native_indirect_helper_gep_drops_signed_zero_record_index() {
