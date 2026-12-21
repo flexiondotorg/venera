@@ -1225,13 +1225,18 @@ static VGMTLTexture *vg_new_texture_impl(id<MTLDevice> device, MTLTextureDescrip
         }
     }
     vgtrace("texture: vkCreateImage %lux%lu format %d usage 0x%x", (unsigned long)t->_width, (unsigned long)t->_height, f->vk, usage);
+    uint64_t createStart = vg_perf_on() ? vg_now() : 0;
     VkResult r = gVk.vkCreateImage(gVk.device, &ici, NULL, &t->_image);
+    uint64_t createNs = createStart ? vg_now() - createStart : 0;
     if (r != VK_SUCCESS) {
         vglog("texture: vkCreateImage %d", r);
         return nil;
     }
     VkMemoryRequirements req;
     gVk.vkGetImageMemoryRequirements(gVk.device, t->_image, &req);
+    if (createStart) {
+        vg_perf(VG_PERF_IMAGE_CREATE, req.size, createNs);
+    }
     VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, req.size,
                                 vg_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
     VkMemoryDedicatedAllocateInfo ded = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, NULL, t->_image, VK_NULL_HANDLE};

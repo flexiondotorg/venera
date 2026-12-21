@@ -28,7 +28,10 @@ static const char *const kNames[VG_PERF_N] = {"pull copy", "pull GPU", "write-ba
                                               "GPU clock calibration: maximum deviation",
                                               "GPU idle before a command buffer (its start - the previous end, GPU clock)",
                                               "command buffer commit->done: display frames only",
-                                              "GPU time: display frames only"};
+                                              "GPU time: display frames only",
+                                              "framebuffer fetch: new copy image (logical bytes)",
+                                              "framebuffer fetch: blank acquisition (logical bytes)",
+                                              "texture: vkCreateImage (required allocation bytes)"};
 
 void vg_perf_count(int kind, uint64_t count, uint64_t bytes, uint64_t ns) {
     atomic_fetch_add_explicit(&gCount[kind], count, memory_order_relaxed);

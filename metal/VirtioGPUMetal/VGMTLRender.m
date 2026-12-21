@@ -1575,8 +1575,19 @@ static VGMTLTexture *vg_fetch_blank(id<MTLDevice> dev, uint32_t width, uint32_t 
         VGMTLTexture *src = i < kVGMaxColor ? _colorTex[i] : nil;
         VGMTLTexture *dst = _fetchCopy[i];
         if (!dst) {
+            uint64_t start = vg_perf_on() ? vg_now() : 0;
             dst = src ? vg_fetch_image(_owner.device, src->_pixelFormat, _area.extent.width, _area.extent.height, NO) :
                         vg_fetch_blank(_owner.device, _area.extent.width, _area.extent.height);
+            if (start) {
+                uint64_t elapsed = vg_now() - start;
+                vg_perf(src ? VG_PERF_FETCH_SCRATCH : VG_PERF_FETCH_BLANK, dst.allocatedSize, elapsed);
+                // Record the key of slow allocations without logging every small draw.
+                if (src && elapsed >= 4000000ull) {
+                    vglog("fetch scratch slow: format %lu %ux%u la %d %.3f ms",
+                          (unsigned long)src->_pixelFormat, _area.extent.width, _area.extent.height,
+                          !!(_laMask & (1u << i)), elapsed / 1e6);
+                }
+            }
             if (!dst) {
                 [_owner fail:@"framebuffer fetch: no scratch image"];
                 return VK_NULL_HANDLE;
