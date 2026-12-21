@@ -1,0 +1,40 @@
+From: Martin Wimpress <code@wimpress.io>
+Date: Mon, 21 Dec 2026 16:12:55 +0000
+Subject: [PATCH] venus: retain backoff on macOS fence status errors
+
+A missing reply does not mean that the queue has finished. Keep
+infinite single-fence waits inside the same relaxation loop so that
+a retry cannot bypass the watchdog or release pending resources.
+Apply the same rule to the timed probe. Propagate device loss.
+
+Refs: WW-1045
+---
+diff --git a/src/virtio/vulkan/vn_queue.c b/src/virtio/vulkan/vn_queue.c
+--- a/src/virtio/vulkan/vn_queue.c
++++ b/src/virtio/vulkan/vn_queue.c
+@@ -1737,6 +1737,15 @@
+          vn_relax_init(dev->instance, VN_RELAX_REASON_FENCE);
+       while (result == VK_NOT_READY) {
+          result = vn_find_first_signaled_fence(device, pFences, fenceCount);
++#ifdef __APPLE__
++         /* A missing status reply does not retire the submission. Keep the
++          * same backoff and watchdog across retries of an infinite wait.
++          */
++         if (fenceCount == 1 && timeout == UINT64_MAX &&
++             (result == VK_ERROR_OUT_OF_HOST_MEMORY ||
++              result == VK_ERROR_OUT_OF_DEVICE_MEMORY))
++            result = VK_NOT_READY;
++#endif
+          result =
+             vn_update_sync_result(dev, result, abs_timeout, &relax_state);
+       }
+@@ -1773,6 +1782,9 @@
+       result = vn_GetFenceStatus(device, fence);
+       *probe_ns += os_time_get_nano() - start;
+       (*probe_count)++;
++      if (result == VK_ERROR_OUT_OF_HOST_MEMORY ||
++          result == VK_ERROR_OUT_OF_DEVICE_MEMORY)
++         result = VK_NOT_READY;
+       result = vn_update_sync_result(dev, result, OS_TIMEOUT_INFINITE,
+                                      &relax_state);
+    }
