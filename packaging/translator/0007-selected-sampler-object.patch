@@ -1,9 +1,3 @@
-direnv: loading ~/Development/quickemu-project/quickemu/.envrc
-direnv: using flake
-direnv: nix-direnv: Using cached dev shell
-**********************************************************************
-* 'direnv reload' to update '.direnv/bin/quickemu' for testing  *
-**********************************************************************
 Venera's change to NullMoth's metal2vulkan translator (LGPL-3.0-or-later, packaging/UPSTREAM's TRANSLATOR_COMMIT):
 older AIR can select a sampler object by address and then load its one field. Select the underlying sampler values
 instead. Preserve both states until the texture pass can apply each sampler to its own read.

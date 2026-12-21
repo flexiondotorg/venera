@@ -1,0 +1,53 @@
+Venera's change to NullMoth's metal2vulkan translator (LGPL-3.0-or-later, packaging/UPSTREAM's TRANSLATOR_COMMIT):
+a switch can jump straight to its merge while another case contains a branch. For large control-flow graphs,
+accept that direct target when the header dominates it and it immediately post-dominates the header.
+
+--- a/translator/translator/src/native/cfg/blocks.rs
++++ b/translator/translator/src/native/cfg/blocks.rs
+@@ -998,4 +998,5 @@
+     blocks: &[BodyBlock],
+ ) -> HashMap<String, String> {
++    let mut dominance = None;
+     let by_name = blocks
+         .iter()
+@@ -1040,4 +1041,17 @@
+         if let Some(merge) = merge {
+             merges.insert(block.name.clone(), merge);
++            continue;
++        }
++        // A case can jump straight to the merge while other cases branch internally.
++        // Prove that edge once per graph rather than walking every case's paths.
++        let (dom, post) = dominance
++            .get_or_insert_with(|| (super::graph::block_dominators(blocks), post_idom(blocks)));
++        if let Some(merge) = post.get(&block.name) {
++            if live_targets.contains(merge)
++                && order.get(merge.as_str()).is_some_and(|i| i > header_order)
++                && dom.dominates(&block.name, merge)
++            {
++                merges.insert(block.name.clone(), merge.clone());
++            }
+         }
+     }
+@@ -2352,4 +2366,22 @@
+     }
+
++    #[test]
++    fn direct_switch_target_postdominates_a_branching_case() {
++        let blocks = vec![
++            block(
++                "%switch",
++                "switch i32 %tag, label %default [ i32 0, label %merge i32 1, label %case ]",
++            ),
++            block("%case", "br i1 %cond, label %then, label %merge"),
++            block("%then", "br label %merge"),
++            block("%default", "br label %merge"),
++            block("%merge", "ret void"),
++        ];
++        assert_eq!(
++            infer_direct_switch_merges(&blocks).get("%switch"),
++            Some(&"%merge".to_string())
++        );
++    }
++
+     #[test]
+     fn direct_branch_merge_accepts_only_local_common_reconvergence() {
