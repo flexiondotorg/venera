@@ -418,8 +418,8 @@ static unsigned gPipeLogs = 0;
     } while (0)
 static IOService *displayFramebuffer();
 static const OSSymbol *gSymScanoutInfo, *gSymPresent, *gSymNewClient;   // made in start()
-static const OSSymbol *gSymTwinFor, *gSymScanoutBlob;                   // 5c, made in start()
-static IOService *coreService();                                         // the core (VirtioGPU), for blob scanouts
+static const OSSymbol *gSymTwinFor, *gSymScanoutBlob, *gSymScanoutTwin;
+static IOService *gCore;                                                 // retained through present loop removal
 static SInt64 gIopBlob = 0;                                              // frames shown from a twin (5c)
 static volatile bool gBlobShown = false;                                 // a twin is on scanout 0
 // Blob flips run on a work loop of their own (5c): QEMU answers SET_SCANOUT_BLOB / RESOURCE_FLUSH only after it has
@@ -430,14 +430,16 @@ static volatile bool gBlobShown = false;                                 // a tw
 static IOWorkLoop *gPresentLoop;
 static IOTimerEventSource *gPresentTimer;
 static IOLock *gPresentLock;
+static bool gFlipActive;
 struct PendingFlip {
     uint32_t twin[6];   // resource, width, height, stride, the frame wanted, surface
-    uint64_t sinceAbs;  // when it was asked for (a frame never marked ready flips anyway after 100 ms)
+    uint64_t sinceAbs;
+    bool deferred;
 };
 static const int kPendingMax = 8;
 static PendingFlip gPending[kPendingMax];   // oldest first
 static int gPendingCount = 0;
-static SInt64 gFlipNs = 0, gFlipMaxNs = 0, gFlips = 0, gFlipsSkipped = 0, gFlipsUnready = 0;
+static SInt64 gFlipNs = 0, gFlipMaxNs = 0, gFlips = 0, gFlipsSkipped = 0, gFlipsDeferred = 0, gFlipsFailed = 0;
 // Wait this many ms after a flip (0 = no limit). For display-rate pacing, the scanout call and the wait share one
 // refresh interval. A slower explicit throttle keeps its full wait. Override with vgpuflipms or `acceltest flipms N`.
 static volatile uint32_t gFlipMinMs = 12;
@@ -510,82 +512,119 @@ static void presentTick(OSObject *, IOTimerEventSource *) {
         }
         PendingFlip q[kPendingMax];
         IOLockLock(gPresentLock);
-        int n = gPendingCount;
+        int n = gIop ? gPendingCount : 0;
         memcpy(q, gPending, sizeof(PendingFlip) * (size_t)n);
         IOLockUnlock(gPresentLock);
         if (!n) {
             return;
         }
-        IOService *core = coreService();
+        IOService *core = gCore;
         // A frame must be in its twin (its GPU copy done) before it is shown: the newest one the plugin has marked
-        // ready goes, older ones are dropped. None ready: look again every ms; after 100 ms the newest goes anyway.
+        // ready goes, older ones are dropped. After 100 ms stop polling and ask the core to wake us on completion.
         // Not a twin a newer frame of its surface is being copied into right now (two twins a surface, core 0.5.8:
         // the surface's latest frame went into the same twin and isn't ready): that would show it half copied.
+        uint64_t waited = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - q[0].sinceAbs, &waited);
+        const bool park = waited >= 100000000ULL;
         int pick = -1;
         uint32_t current[6] = {};
-        bool unchecked = false;
+        bool invalid = false, superseded = false;
         for (int i = n - 1; i >= 0 && pick < 0; i--) {
             uint32_t now[6] = {};
+            VGPUTwinCheck check = {q[i].twin[0], false};
             if (!core || !q[i].twin[4] ||
-                core->callPlatformFunction(gSymTwinFor, false, (void *)(uintptr_t)q[i].twin[5], now, nullptr,
-                                           nullptr) != kIOReturnSuccess) {
-                unchecked = true;
+                core->callPlatformFunction(gSymTwinFor, false, (void *)(uintptr_t)q[i].twin[5], now, &check,
+                                           park ? gPresentTimer : nullptr) != kIOReturnSuccess ||
+                (int32_t)(now[4] - q[i].twin[4]) < 0) {
+                invalid = true;
                 pick = i;
-            } else if ((int32_t)(now[5] - q[i].twin[4]) >= 0 &&
-                       !(now[0] == q[i].twin[0] && now[4] != q[i].twin[4] && (int32_t)(now[5] - now[4]) < 0)) {
+            } else if (now[4] != q[i].twin[4]) {
+                superseded = true;
+                pick = i;
+            } else if (now[5] == q[i].twin[4]) {
+                pick = i;
+            } else if (park && !check.supported) {
+                invalid = true;   // an older core cannot wake a parked request
                 pick = i;
             }
             if (i == n - 1 || pick == i) {
                 memcpy(current, now, sizeof(current));
             }
         }
-        uint64_t waited = 0;
         if (pick < 0) {
-            absolutetime_to_nanoseconds(mach_absolute_time() - q[0].sinceAbs, &waited);
-            if (waited < 100000000ULL) {
+            if (!park) {
                 gPresentTimer->setTimeoutUS(1000);
-                return;
+            } else {
+                IOLockLock(gPresentLock);
+                if (gPendingCount && gPending[0].sinceAbs == q[0].sinceAbs && !gPending[0].deferred) {
+                    gPending[0].deferred = true;
+                    gFlipsDeferred++;
+                }
+                IOLockUnlock(gPresentLock);
             }
-            gFlipsUnready++;
-            pick = n - 1;
+            return;
         }
         uint32_t t[6];
         memcpy(t, q[pick].twin, sizeof(t));
         IOLockLock(gPresentLock);
-        // taken, with everything older (requests that came meanwhile stay; the queue only grows at its end, and only
-        // scanoutFramebufferAgain empties it)
+        // Reserve only the chosen request. Keep older candidates until the core confirms the switch.
         int drop = 0;
         while (drop < gPendingCount && !(gPending[drop].twin[0] == t[0] && gPending[drop].twin[4] == t[4] &&
                                          gPending[drop].sinceAbs == q[pick].sinceAbs)) {
             drop++;
         }
-        const bool queued = drop < gPendingCount;
+        const bool queued = gIop && drop < gPendingCount;
         if (queued) {
-            gFlipsSkipped += drop;
-            drop++;
-            memmove(gPending, gPending + drop, sizeof(PendingFlip) * (size_t)(gPendingCount - drop));
-            gPendingCount -= drop;
+            gFlipsSkipped += superseded;
+            gPendingCount--;
+            memmove(gPending + drop, gPending + drop + 1, sizeof(PendingFlip) * (size_t)(gPendingCount - drop));
+            gFlipActive = !invalid && !superseded;
         }
         IOLockUnlock(gPresentLock);
+        if (!queued || superseded) {
+            continue;
+        }
         const uint64_t flipStart = mach_absolute_time();
         IOReturn result = kIOReturnNotReady;
-        if (core) {
-            result = core->callPlatformFunction(gSymScanoutBlob, false, (void *)(uintptr_t)t[0], (void *)(uintptr_t)t[1],
-                                                (void *)(uintptr_t)t[2], (void *)(uintptr_t)t[3]);
+        if (!invalid) {
+            result = core->callPlatformFunction(gSymScanoutTwin, false, t, nullptr, nullptr, nullptr);
         }
-        gLastFlipAbs = mach_absolute_time();
-        publishShown(t[5]);   // what the screen shows now (the plugin's display snapshots read it)
+        const uint64_t end = mach_absolute_time();
+        if (!invalid) {
+            if (result == kIOReturnSuccess) {
+                publishShown(t[5]);
+            }
+            IOLockLock(gPresentLock);
+            if (result == kIOReturnSuccess) {
+                gBlobShown = true;
+                int older = 0;
+                while (older < gPendingCount && gPending[older].sinceAbs < q[pick].sinceAbs) {
+                    older++;
+                }
+                gFlipsSkipped += older;
+                gPendingCount -= older;
+                memmove(gPending, gPending + older, sizeof(PendingFlip) * (size_t)gPendingCount);
+            }
+            gFlipActive = false;
+            IOLockWakeup(gPresentLock, &gFlipActive, false);
+            IOLockUnlock(gPresentLock);
+        }
         uint64_t ns = 0;
-        absolutetime_to_nanoseconds(gLastFlipAbs - flipStart, &ns);
+        absolutetime_to_nanoseconds(end - flipStart, &ns);
         static unsigned incidents;
-        if ((waited || unchecked || !queued || result != kIOReturnSuccess) && incidents < 16) {
+        if ((park || result != kIOReturnSuccess) && incidents < 16) {
             uint64_t at = 0, age = 0;
             absolutetime_to_nanoseconds(flipStart, &at);
             absolutetime_to_nanoseconds(flipStart - q[pick].sinceAbs, &age);
-            vlog("flipdiag %u at=%llu dt=%llu oldest=%llu age=%llu n=%d q=%d bypass=%d s=%u want=%u/%u cur=%u/%u/%u rc=%x",
-                 ++incidents, at, ns, waited, age, n, queued, unchecked, t[5], t[0], t[4], current[0], current[4],
+            vlog("flipdiag %u at=%llu dt=%llu oldest=%llu age=%llu n=%d invalid=%d s=%u want=%u/%u cur=%u/%u/%u rc=%x",
+                 ++incidents, at, ns, waited, age, n, invalid, t[5], t[0], t[4], current[0], current[4],
                  current[5], result);
         }
+        if (result != kIOReturnSuccess) {
+            gFlipsFailed++;
+            continue;
+        }
+        gLastFlipAbs = end;
         gLastFlipDurationNs = ns;
         paceMark(&gPaceFlip, gLastFlipAbs);
         paceBin(&gFlipDur, ns, kDurEdges);
@@ -597,12 +636,15 @@ static void presentTick(OSObject *, IOTimerEventSource *) {
     }
 }
 
-// Queues a flip (performTransaction); false when there is no present loop (then the caller flips itself).
 static bool queueFlip(const uint32_t twin[6], uint32_t surface) {
-    if (!gPresentTimer || !gPresentLock) {
+    if (!gPresentLock) {
         return false;
     }
     IOLockLock(gPresentLock);
+    if (!gIop || !gPresentTimer) {
+        IOLockUnlock(gPresentLock);
+        return false;
+    }
     if (gPendingCount == kPendingMax) {   // full: the oldest goes unshown
         gFlipsSkipped++;
         memmove(gPending, gPending + 1, sizeof(PendingFlip) * (kPendingMax - 1));
@@ -613,24 +655,34 @@ static bool queueFlip(const uint32_t twin[6], uint32_t surface) {
     p->twin[4] = twin[4];   // the frame last submitted into this twin: the one this transaction shows
     p->twin[5] = surface;
     p->sinceAbs = mach_absolute_time();
+    p->deferred = false;
+    IOTimerEventSource *timer = gPresentTimer;
+    timer->retain();
     IOLockUnlock(gPresentLock);
-    gPresentTimer->setTimeoutUS(1);
+    timer->setTimeoutUS(1);
+    timer->release();
     return true;
 }
 
 // Back to the framebuffer's own resource (the CPU path, a withdraw).
 static void scanoutFramebufferAgain() {
-    if (gPresentLock) {   // a queued flip must not land after this
-        IOLockLock(gPresentLock);
-        gPendingCount = 0;
-        IOLockUnlock(gPresentLock);
+    if (!gPresentLock) {
+        return;
+    }
+    IOLockLock(gPresentLock);
+    gPendingCount = 0;
+    // A flip already dequeued must finish before the framebuffer is restored. Appends do not
+    // wait for the host's normal scanout read-back.
+    while (gFlipActive) {
+        IOLockSleep(gPresentLock, &gFlipActive, THREAD_UNINT);
     }
     if (gBlobShown || gPresentTimer) {   // with flips on their own loop, one may have just landed: ask the core
-        if (IOService *core = coreService()) {
+        if (IOService *core = gCore) {
             core->callPlatformFunction(gSymScanoutBlob, false, nullptr, nullptr, nullptr, nullptr);
         }
         gBlobShown = false;
     }
+    IOLockUnlock(gPresentLock);
 }
 static void iopPublishCounts();
 
@@ -824,30 +876,33 @@ IOReturn VGDisplayPipe::performTransactionTimed(IOAccelDisplayPipeTransaction2 *
     }
     if (!noBlob && fmt == NV_IOP_FMT_BGRA) {
         uint32_t twin[6] = {};
-        IOService *core = coreService();
+        if (!gPresentLock) {
+            IOPFAIL(kIOReturnNotReady, "present lock unavailable");
+        }
+        const uint32_t surface = s->getSurfaceID();
+        IOLockLock(gPresentLock);
+        if (!gIop) {
+            IOLockUnlock(gPresentLock);
+            return kIOReturnNotReady;
+        }
+        bool found = gCore && gCore->callPlatformFunction(gSymTwinFor, false, (void *)(uintptr_t)surface, twin,
+                                                         nullptr, nullptr) == kIOReturnSuccess;
+        IOLockUnlock(gPresentLock);
         VGPUScanoutInfo qi = {};
-        if (core && core->callPlatformFunction(gSymTwinFor, false, (void *)(uintptr_t)s->getSurfaceID(), twin, nullptr,
-                                               nullptr) == kIOReturnSuccess &&
-            twin[1] == W && twin[2] == H &&
+        if (found && twin[1] == W && twin[2] == H &&
             fb->callPlatformFunction(gSymScanoutInfo, false, &qi, nullptr, nullptr, nullptr) == kIOReturnSuccess &&
             qi.width == W && qi.height == H) {
             paceMark(&gPaceTxn, mach_absolute_time());
-            IOReturn br = queueFlip(twin, s->getSurfaceID()) ? kIOReturnSuccess
-                                          : core->callPlatformFunction(gSymScanoutBlob, false, (void *)(uintptr_t)twin[0],
-                                                                       (void *)(uintptr_t)twin[1],
-                                                                       (void *)(uintptr_t)twin[2],
-                                                                       (void *)(uintptr_t)twin[3]);
-            if (br == kIOReturnSuccess) {
-                gBlobShown = true;
-                SInt64 n = OSAddAtomic64(1, &gIopBlob);
-                OSAddAtomic64(1, &gIopOk);
-                if (n < 3 || n % 600 == 0) {
-                    IOPLOG("frame from twin #%lld: surface 0x%x -> blob %u (%ux%u stride %u)", (long long)n + 1,
-                           s->getSurfaceID(), twin[0], twin[1], twin[2], twin[3]);
-                }
-                return kIOReturnSuccess;
+            if (!queueFlip(twin, surface)) {
+                IOPFAIL(kIOReturnNotReady, "present loop unavailable for blob %u", twin[0]);
             }
-            IOPLOG("blob scanout of %u refused (0x%x): copying instead", twin[0], br);
+            SInt64 n = OSAddAtomic64(1, &gIopBlob);
+            OSAddAtomic64(1, &gIopOk);
+            if (n < 3 || n % 600 == 0) {
+                IOPLOG("frame from twin #%lld: surface 0x%x -> blob %u (%ux%u stride %u)", (long long)n + 1,
+                       s->getSurfaceID(), twin[0], twin[1], twin[2], twin[3]);
+            }
+            return kIOReturnSuccess;
         }
     }
     scanoutFramebufferAgain();
@@ -977,7 +1032,7 @@ public:
     void releaseHold(const char *why);
     bool registerFramebuffer();
     void nameOnFramebuffer(bool on);
-    IOService *findCore();
+    IOService *copyCore();
     void withdrawForWindowServer(const char *why);
     void armForWindowServer(const char *why);
     void request(SInt32 what) {
@@ -1090,14 +1145,6 @@ static void publishShown(uint32_t surface) {
     }
 }
 
-static IOService *coreService() {
-    static IOService *core;
-    if (!core && gAccel) {
-        core = gAccel->findCore();   // the core outlives us (it is our provider's other client)
-    }
-    return core;
-}
-
 static void iopPublishCounts() {
     if (!gAccel) {
         return;
@@ -1115,9 +1162,9 @@ static void iopPublishCounts() {
              span ? (long long)((gIopCalls * 10000000000LL / (SInt64)span) % 10) : 0LL);
     gAccel->setProperty("VirtioGPUPipeTiming", line);
     snprintf(line, sizeof(line), "%lld flips, avg %lld us, max %lld us; %lld frames replaced before their flip, %lld "
-             "flipped unready",
+             "deferred for completion, %lld failed",
              (long long)gFlips, gFlips ? (long long)(gFlipNs / gFlips / 1000) : 0LL, (long long)(gFlipMaxNs / 1000),
-             (long long)gFlipsSkipped, (long long)gFlipsUnready);
+             (long long)gFlipsSkipped, (long long)gFlipsDeferred, (long long)gFlipsFailed);
     gAccel->setProperty("VirtioGPUBlobFlips", line);
     char pace[600];
     int k = paceLine(pace, sizeof(pace), "frame gaps ms", &gPaceTxn, kGapEdges, false);
@@ -1204,6 +1251,7 @@ bool VirtioGPUAccel::start(IOService *provider) {
     gSymPresent = OSSymbol::withCStringNoCopy(kVGPUFBPresent);
     gSymTwinFor = OSSymbol::withCStringNoCopy(kVGPUTwinFor);
     gSymScanoutBlob = OSSymbol::withCStringNoCopy(kVGPUScanoutBlob);
+    gSymScanoutTwin = OSSymbol::withCStringNoCopy(kVGPUScanoutTwin);
     gSymNewClient = OSSymbol::withCStringNoCopy(kVGPUNewClient);
     pci_ = OSDynamicCast(IOPCIDevice, provider);
     setProperty("IOAccelRevision", 2ULL, 32);
@@ -1225,14 +1273,17 @@ bool VirtioGPUAccel::start(IOService *provider) {
     if (uint32_t ms = 0; PE_parse_boot_argn("vgpuflipms", &ms, sizeof(ms))) {
         gFlipMinMs = ms;
     }
-    if (gate >= 3 && !gPresentLoop) {
-        gPresentLock = IOLockAlloc();
+    if (gate >= 3 && !gPresentTimer) {
+        if (!gPresentLock) {
+            gPresentLock = IOLockAlloc();
+        }
         gPresentLoop = IOWorkLoop::workLoop();
         gPresentTimer = IOTimerEventSource::timerEventSource(this, presentTick);
         if (!gPresentLock || !gPresentLoop || !gPresentTimer ||
             gPresentLoop->addEventSource(gPresentTimer) != kIOReturnSuccess) {
-            vlog("start: present work loop setup failed: blob flips run inline");
+            vlog("start: present work loop setup failed: no blob flips");
             OSSafeReleaseNULL(gPresentTimer);
+            OSSafeReleaseNULL(gPresentLoop);
         }
     }
     if (gate >= 3) {
@@ -1400,6 +1451,12 @@ void VirtioGPUAccel::armTick(IOTimerEventSource *) {
         releaseHold("framebuffer not registered");
         return;
     }
+    if (gPresentLock) {
+        IOService *core = copyCore();
+        IOLockLock(gPresentLock);
+        gCore = core;
+        IOLockUnlock(gPresentLock);
+    }
     armed_ = 1;
     uint8_t *dm = (uint8_t *)dm_;
     vlog("arm: display_mode_will_change/did_change (pipes %u)", *(volatile uint32_t *)(dm + 0x108));
@@ -1461,12 +1518,13 @@ void VirtioGPUAccel::armForWindowServer(const char *why) {
     vlog("arm: MetalPluginName published, WindowServer allowed (%s; AGDC %s)", why, agdc_ ? "up" : "NOT up");
 }
 
-IOService *VirtioGPUAccel::findCore() {
+IOService *VirtioGPUAccel::copyCore() {
     IOService *core = nullptr;
     if (OSIterator *it = pci_ ? pci_->getClientIterator() : nullptr) {
         while (OSObject *o = it->getNextObject()) {
             if (o->metaCast("VirtioGPU")) {
                 core = (IOService *)o;
+                core->retain();
                 break;
             }
         }
@@ -1617,13 +1675,14 @@ IOReturn VirtioGPUAccel::newUserClient(task_t owningTask, void *securityID, UInt
             }
         }
     }
-    IOService *core = findCore();
+    IOService *core = copyCore();
     if (!core) {
         vlog("Venus client for %s: no core service", who);
         return kIOReturnNotAttached;
     }
     IOUserClient *uc = nullptr;
     IOReturn r = core->callPlatformFunction(gSymNewClient, false, (void *)owningTask, &uc, securityID, nullptr);
+    core->release();
     if (r != kIOReturnSuccess || !uc) {
         vlog("Venus client for %s: the core refused (0x%x)", who, r);
         return r ? r : kIOReturnNoResources;
@@ -1653,16 +1712,36 @@ IOReturn VirtioGPUAccel::newUserClient(task_t owningTask, void *securityID, UInt
 }
 
 void VirtioGPUAccel::stop(IOService *provider) {
-    gIop = 0;
     if (fbNote_) {
         fbNote_->remove();
         fbNote_ = nullptr;
     }
-    if (armTimer_) {
-        armTimer_->cancelTimeout();
+    if (armLoop_ && armTimer_) {
+        armTimer_->disable();
+        armLoop_->removeEventSource(armTimer_);   // drain the last arm before closing transactions
     }
     if (holdTimer_) {
         holdTimer_->cancelTimeout();
+    }
+    gIop = 0;
+    if (gPresentLock) {
+        if (gPresentTimer) {
+            gPresentTimer->disable();
+            gPresentLoop->removeEventSource(gPresentTimer);
+        }
+        scanoutFramebufferAgain();
+        IOLockLock(gPresentLock);
+        auto *timer = gPresentTimer;
+        auto *core = gCore;
+        gPresentTimer = nullptr;
+        gCore = nullptr;
+        IOLockUnlock(gPresentLock);
+        if (core && timer) {
+            core->callPlatformFunction(gSymScanoutTwin, false, nullptr, timer, nullptr, nullptr);
+        }
+        OSSafeReleaseNULL(core);
+        OSSafeReleaseNULL(timer);
+        OSSafeReleaseNULL(gPresentLoop);
     }
     releaseHold("stop");
     IOGraphicsAccelerator2::stop(provider);
@@ -1683,7 +1762,7 @@ IOReturn VirtioGPUAccel::setProperties(OSObject *properties) {
             bzero(&gPaceTxn, sizeof(gPaceTxn));
             bzero(&gPaceFlip, sizeof(gPaceFlip));
             bzero(&gFlipDur, sizeof(gFlipDur));
-            gFlipsSkipped = gFlipsUnready = 0;   // per measurement too (5c round 6)
+            gFlipsSkipped = gFlipsDeferred = gFlipsFailed = 0;
         }
         iopPublishCounts();   // the property shows this at once (it is otherwise renewed every 60 frames)
         return kIOReturnSuccess;
@@ -1750,9 +1829,6 @@ void VirtioGPUAccel::free() {
         gAccel = nullptr;
     }
     if (armLoop_) {
-        if (armTimer_) {
-            armLoop_->removeEventSource(armTimer_);
-        }
         if (holdTimer_) {
             armLoop_->removeEventSource(holdTimer_);
         }

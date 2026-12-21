@@ -46,6 +46,15 @@ struct VGPUScanoutInfo {
 
 // Stage 5c, accelerator -> core: the blob twin of an IOSurface (p1 = surface id as uintptr_t, p2 = uint32_t[6]
 // {resource, width, height, stride, submitted frame, ready frame} out; kIOReturnNotFound when it has none).
+// Optional p3 checks that the queued resource still belongs to the surface. A matching core acknowledges the
+// check and retains p4 (an optional present timer) until the next ready mark or until the twin is removed.
+struct VGPUTwinCheck {
+    unsigned resource;
+    bool supported;
+};
 #define kVGPUTwinFor "vgpu.twinFor"
+// p1 = uint32_t[6] {resource, width, height, stride, frame, surface}. Recheck before switching scanout.
+// p1 null: detach the present timer in p2 when its work loop stops.
+#define kVGPUScanoutTwin "vgpu.scanoutTwin"
 // Stage 5c: show a blob on scanout 0 (p1 resource, p2 width, p3 height, p4 stride), or the framebuffer again (p1 0).
 #define kVGPUScanoutBlob "vgpu.scanoutBlob"

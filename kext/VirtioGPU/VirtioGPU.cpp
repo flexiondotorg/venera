@@ -169,6 +169,7 @@ bool VirtioGPU::start(IOService *provider) {
     commandLock_ = IOLockAlloc();
     scanoutLock_ = IOLockAlloc();
     twinLock_ = IOLockAlloc();
+    stopping_ = false;
     cursorLock_ = IOLockAlloc();
     LOG("core start: stage 2c (MSI-X, scanout API for the framebuffer)");
     pci_->setMemoryEnable(true);
@@ -205,6 +206,23 @@ bool VirtioGPU::start(IOService *provider) {
 }
 
 void VirtioGPU::stop(IOService *provider) {
+    if (scanoutLock_) {
+        IOLockLock(scanoutLock_);
+    }
+    if (twinLock_) {
+        IOLockLock(twinLock_);
+    }
+    stopping_ = true;
+    if (twinLock_) {
+        for (auto &t : twins_) {
+            OSSafeReleaseNULL(t.wake);
+            t = {};
+        }
+        IOLockUnlock(twinLock_);
+    }
+    if (scanoutLock_) {
+        IOLockUnlock(scanoutLock_);
+    }
     if (display_) {
         display_->terminate();
         display_->release();
@@ -951,11 +969,16 @@ bool VirtioGPU::setScanout(IOBufferMemoryDescriptor *memory, uint32_t width, uin
     return ok;
 }
 
-bool VirtioGPU::setScanoutBlob(uint32_t resource, uint32_t width, uint32_t height, uint32_t stride, uint32_t offset) {
-    if (!ready() || !scanoutLock_) {
+bool VirtioGPU::setScanoutBlob(uint32_t resource, uint32_t width, uint32_t height, uint32_t stride, uint32_t offset,
+                               uint32_t surface, uint32_t frame) {
+    if (!scanoutLock_) {
         return false;
     }
     IOLockLock(scanoutLock_);
+    if (stopping_ || !ready()) {
+        IOLockUnlock(scanoutLock_);
+        return false;
+    }
     bool ok;
     if (!resource) {   // back to the framebuffer's 2D resource
         if (!scanoutBlob_) {
@@ -971,7 +994,9 @@ bool VirtioGPU::setScanoutBlob(uint32_t resource, uint32_t width, uint32_t heigh
         uint32_t type = simple(sizeof(*set));
         ok = type == vgpu::kRespOkNoData;
         LOG("SET_SCANOUT back to res %u (from blob %u) -> %s", scanoutResource_, scanoutBlob_, respName(type));
-        scanoutBlob_ = 0;
+        if (ok) {
+            scanoutBlob_ = 0;
+        }
         IOLockUnlock(scanoutLock_);
         if (ok) {
             flush(0, 0, scanoutWidth_, scanoutHeight_);
@@ -981,6 +1006,26 @@ bool VirtioGPU::setScanoutBlob(uint32_t resource, uint32_t width, uint32_t heigh
     if (!width || !height || stride < width * 4) {
         IOLockUnlock(scanoutLock_);
         return false;
+    }
+    // The selector's snapshot can be stale. Keep markTwin out until the switch finishes, not through the
+    // subsequent read-back. The lock order is scanout, twin, command. Twin removal releases twin before scanout.
+    if (surface) {
+        IOLockLock(twinLock_);
+        bool valid = false;
+        for (const auto &t : twins_) {
+            if (t.surface == surface && (t.resource == resource || t.resource2 == resource)) {
+                const unsigned slot = resource == t.resource2;
+                valid = frame && t.submitted[slot] == frame && t.ready[slot] == frame &&
+                        width == t.width && height == t.height && stride == t.stride &&
+                        width == scanoutWidth_ && height == scanoutHeight_;
+                break;
+            }
+        }
+        if (!valid) {
+            IOLockUnlock(twinLock_);
+            IOLockUnlock(scanoutLock_);
+            return false;
+        }
     }
     if (resource != scanoutBlob_) {
         auto *set = reinterpret_cast<vgpu::CmdSetScanoutBlob *>(commandBytes_);
@@ -1001,10 +1046,16 @@ bool VirtioGPU::setScanoutBlob(uint32_t resource, uint32_t width, uint32_t heigh
                 respName(type));
         }
         if (!ok) {
+            if (surface) {
+                IOLockUnlock(twinLock_);
+            }
             IOLockUnlock(scanoutLock_);
             return false;
         }
         scanoutBlob_ = resource;
+    }
+    if (surface) {
+        IOLockUnlock(twinLock_);
     }
     auto *f = reinterpret_cast<vgpu::CmdResourceFlush *>(commandBytes_);
     bzero(f, sizeof(*f));
@@ -1050,6 +1101,10 @@ IOReturn VirtioGPU::setTwin(task_t task, uint32_t surface, uint32_t resource, ui
         return kIOReturnBadArgument;
     }
     IOLockLock(twinLock_);
+    if (stopping_) {
+        IOLockUnlock(twinLock_);
+        return kIOReturnNotReady;
+    }
     if (resource) {
         bool owned = false, owned2 = !resource2;
         for (unsigned i = 0; i < kMaxClients; i++) {
@@ -1076,6 +1131,9 @@ IOReturn VirtioGPU::setTwin(task_t task, uint32_t surface, uint32_t resource, ui
         }
     }
     uint32_t old = slot < kMaxTwins ? twins_[slot].resource : 0, old2 = slot < kMaxTwins ? twins_[slot].resource2 : 0;
+    if (slot < kMaxTwins) {
+        OSSafeReleaseNULL(twins_[slot].wake);
+    }
     if (!resource) {
         if (slot < kMaxTwins) {
             twins_[slot] = {};
@@ -1088,7 +1146,7 @@ IOReturn VirtioGPU::setTwin(task_t task, uint32_t surface, uint32_t resource, ui
             IOLockUnlock(twinLock_);
             return kIOReturnNoSpace;
         }
-        twins_[slot] = {surface, resource, width, height, stride, 0, 0, task, false, resource2, 0};
+        twins_[slot] = {surface, resource, width, height, stride, {}, {}, task, false, resource2, 0, nullptr};
     }
     IOLockUnlock(twinLock_);
     uint32_t on = scanoutBlob_;
@@ -1113,6 +1171,7 @@ IOReturn VirtioGPU::markTwin(task_t task, uint32_t surface, uint32_t frame, bool
         return kIOReturnBadArgument;
     }
     IOReturn r = kIOReturnNotFound;
+    IOTimerEventSource *wake = nullptr;
     IOLockLock(twinLock_);
     for (unsigned i = 0; i < kMaxTwins; i++) {
         if (twins_[i].surface == surface) {
@@ -1127,7 +1186,19 @@ IOReturn VirtioGPU::markTwin(task_t task, uint32_t surface, uint32_t frame, bool
                 if (use) {
                     *use = t.cur;
                 }
-                (ready ? t.ready : t.submitted) = frame;
+                if (ready) {
+                    // Ignore a late completion for a copy that has already been overwritten.
+                    for (unsigned slot = 0; slot < 2; slot++) {
+                        if (t.submitted[slot] == frame) {
+                            t.ready[slot] = frame;
+                        }
+                    }
+                    wake = t.wake;
+                    t.wake = nullptr;
+                } else {
+                    t.submitted[t.cur] = frame;
+                    t.ready[t.cur] = 0;
+                }
                 *shown = t.shown;
                 r = kIOReturnSuccess;
                 if (!ready) {   // a new frame into this twin
@@ -1147,6 +1218,10 @@ IOReturn VirtioGPU::markTwin(task_t task, uint32_t surface, uint32_t frame, bool
         }
     }
     IOLockUnlock(twinLock_);
+    if (wake) {
+        wake->setTimeoutUS(1);
+        wake->release();
+    }
     return r;
 }
 
@@ -1222,6 +1297,7 @@ void VirtioGPU::forgetResource(uint32_t resource) {
     IOLockLock(twinLock_);
     for (unsigned i = 0; i < kMaxTwins; i++) {
         if (twins_[i].resource == resource || (twins_[i].resource2 && twins_[i].resource2 == resource)) {
+            OSSafeReleaseNULL(twins_[i].wake);
             twins_[i] = {};
         }
     }
@@ -1236,16 +1312,26 @@ void VirtioGPU::forgetResource(uint32_t resource) {
     }
 }
 
-bool VirtioGPU::twinFor(uint32_t surface, Twin *out) {
+bool VirtioGPU::twinFor(uint32_t surface, Twin *out, uint32_t resource, IOTimerEventSource *wake) {
     if (!twinLock_ || !surface) {
         return false;
     }
     bool found = false;
     IOLockLock(twinLock_);
     for (unsigned i = 0; i < kMaxTwins && !found; i++) {
-        if (twins_[i].surface == surface) {
-            twins_[i].shown = true;   // only the accelerator's display path asks (transactions, the flip loop)
-            *out = twins_[i];
+        Twin &t = twins_[i];
+        if (t.surface == surface && (!resource || resource == t.resource || resource == t.resource2)) {
+            // Read and arm under the same lock as markTwin. A racing completion either appears in the
+            // snapshot or wakes the selector. The present loop is shared by all surfaces.
+            const unsigned slot = resource ? (t.resource2 == resource) : t.cur;
+            if (wake && t.ready[slot] != t.submitted[slot] && t.wake != wake) {
+                OSSafeReleaseNULL(t.wake);
+                wake->retain();
+                t.wake = wake;
+            }
+            t.shown = true;   // only the accelerator's display path asks (transactions, the flip loop)
+            *out = t;
+            out->cur = slot;
             found = true;
         }
     }
@@ -1354,13 +1440,35 @@ IOReturn VirtioGPU::callPlatformFunction(const OSSymbol *name, bool wait, void *
     }
     if (name->isEqualTo(kVGPUTwinFor)) {
         Twin t;
-        if (!p2 || !twinFor((uint32_t)(uintptr_t)p1, &t)) {
+        auto *check = static_cast<VGPUTwinCheck *>(p3);
+        if (!p2 || !twinFor((uint32_t)(uintptr_t)p1, &t, check ? check->resource : 0,
+                            check ? static_cast<IOTimerEventSource *>(p4) : nullptr)) {
             return kIOReturnNotFound;
+        }
+        if (check) {
+            check->supported = true;
         }
         uint32_t *out = static_cast<uint32_t *>(p2);
         out[0] = t.res(), out[1] = t.width, out[2] = t.height, out[3] = t.stride;
-        out[4] = t.submitted, out[5] = t.ready;
+        out[4] = t.submitted[t.cur], out[5] = t.ready[t.cur];
         return kIOReturnSuccess;
+    }
+    if (name->isEqualTo(kVGPUScanoutTwin)) {
+        if (!p1 && p2 && twinLock_) {
+            IOLockLock(twinLock_);
+            for (auto &t : twins_) {
+                if (t.wake == p2) {
+                    OSSafeReleaseNULL(t.wake);
+                }
+            }
+            IOLockUnlock(twinLock_);
+            return kIOReturnSuccess;
+        }
+        const auto *t = static_cast<const uint32_t *>(p1);
+        if (!t || !t[0] || !t[5] || !twinLock_) {
+            return kIOReturnBadArgument;
+        }
+        return setScanoutBlob(t[0], t[1], t[2], t[3], 0, t[5], t[4]) ? kIOReturnSuccess : kIOReturnError;
     }
     if (name->isEqualTo(kVGPUScanoutBlob)) {
         return setScanoutBlob((uint32_t)(uintptr_t)p1, (uint32_t)(uintptr_t)p2, (uint32_t)(uintptr_t)p3,

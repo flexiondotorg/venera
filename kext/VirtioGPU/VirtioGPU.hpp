@@ -6,6 +6,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOFilterInterruptEventSource.h>
 #include <IOKit/IOService.h>
+#include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <libkern/c++/OSData.h>
@@ -43,7 +44,8 @@ public:
     // Stage 5c: shows blob resource `resource` (BGRX, `stride` bytes per row from `offset`) on scanout 0 and flushes
     // it; resource 0 puts the framebuffer's own 2D resource back. While a blob is shown, flush() of the 2D resource
     // does nothing (nothing of it is on screen).
-    bool setScanoutBlob(uint32_t resource, uint32_t width, uint32_t height, uint32_t stride, uint32_t offset);
+    bool setScanoutBlob(uint32_t resource, uint32_t width, uint32_t height, uint32_t stride, uint32_t offset,
+                        uint32_t surface = 0, uint32_t frame = 0);
     uint32_t scanoutBlob() const { return scanoutBlob_; }
 
     // Stage 5c: blob twins of IOSurfaces (kVGUCSetTwin). Clients register so a twin can be checked against the
@@ -58,11 +60,12 @@ public:
     // the last frame went into, the one a transaction shows.
     struct Twin {
         uint32_t surface, resource, width, height, stride;
-        uint32_t submitted, ready;   // frame numbers (kVGUCTwinMark)
+        uint32_t submitted[2], ready[2];   // the copy in each resource, not just the latest surface mark
         task_t task;                 // whose it is
         bool shown;                  // a display transaction asked for it (twinFor): a real display surface
         uint32_t resource2;
         uint32_t cur;                // 0: resource, 1: resource2
+        IOTimerEventSource *wake;
         uint32_t res() const { return cur ? resource2 : resource; }
     };
     IOReturn markTwin(task_t task, uint32_t surface, uint32_t frame, bool ready, bool *shown, uint32_t *use = nullptr);
@@ -75,7 +78,7 @@ public:
     };
     IOReturn setShare(task_t task, uint32_t surface, uint32_t resource, uint64_t size, const uint32_t params[5]);
     bool shareFor(uint32_t surface, Share *out);
-    bool twinFor(uint32_t surface, Twin *out);
+    bool twinFor(uint32_t surface, Twin *out, uint32_t resource, IOTimerEventSource *wake);
     // Hardware cursor (cursor queue): 64x64 BGRA image + hot spot; position of the hot spot.
     bool setCursor(const uint32_t *pixels, uint32_t hotX, uint32_t hotY);
     void moveCursor(uint32_t x, uint32_t y, bool visible);
@@ -175,6 +178,7 @@ private:
     uint32_t scanoutBlob_ = 0;   // the blob on scanout 0 (5c), 0 when it's the 2D resource
     static constexpr unsigned kMaxClients = 64, kMaxTwins = 16;
     IOLock *twinLock_ = nullptr;
+    bool stopping_ = false;   // written under scanoutLock_ and twinLock_, read under either
     class VirtioGPUUserClient *clients_[kMaxClients] = {};
     Twin twins_[kMaxTwins] = {};
     static constexpr unsigned kMaxShares = 512;
