@@ -87,12 +87,11 @@ static VkComponentMapping vg_components(MTLPixelFormat pf, MTLTextureSwizzleChan
     return (VkComponentMapping){out[0], out[1], out[2], out[3]};
 }
 
-// A luminance-alpha IOSurface ('LA08', 'LA16') wrapped as a two-channel texture: Apple's GPUs read it as (L, L, L, A)
-// and a render target of it keeps a fragment's red and alpha. RenderBox renders tinted icons' glyph masks into them
-// (iconservicesagent) and samples them back; read as plain RG they came out (L, A, 0, 1): yellow-green glyphs, and
-// masks opaque everywhere. The image keeps the plane's bytes (R = L, G = A). Sampling goes through a second view,
-// swizzled (R, R, R, G) under the texture's own swizzle; a pipeline drawing into one stores alpha in green
-// (vg_spirv_alpha_to_green), and its clear color does the same.
+// A luminance-alpha IOSurface ('LA08', 'LA16') used as a render target keeps a fragment's red and alpha.
+// RenderBox draws tinted glyphs into these targets and samples them back. Plain RG reads made the masks
+// opaque and the glyphs yellow-green. Keep R = L and G = A in memory. Sample the target through a second
+// view that applies (R, R, R, G) before the texture's own swizzle. Draws (vg_spirv_alpha_to_green) and
+// clears both store alpha in green.
 static BOOL vg_two_channel(MTLPixelFormat pf) {
     return pf == MTLPixelFormatRG8Unorm || pf == MTLPixelFormatRG8Unorm_sRGB || pf == MTLPixelFormatRG16Unorm ||
            pf == MTLPixelFormatRG16Float;
@@ -100,6 +99,17 @@ static BOOL vg_two_channel(MTLPixelFormat pf) {
 static BOOL vg_surface_is_la(IOSurfaceRef s) {
     OSType f = s ? IOSurfaceGetPixelFormat(s) : 0;
     return f == 'LA08' || f == 'LA16';
+}
+VkImageView vg_la_sample_view(VGMTLTexture *t) {
+    // A read-only RG8 mask exposes its two bytes directly. The compositor reads coverage from green.
+    // Check the wrapper's requested usage, not the broader usage of the shared image.
+    if (t->_usage == MTLTextureUsageShaderRead && t->_pixelFormat == MTLPixelFormatRG8Unorm && vg_swz_identity(t->_swz)) {
+        IOSurfaceRef surface = (t->_parent ?: t)->_surface;
+        if (surface && IOSurfaceGetPixelFormat(surface) == 'LA08') {
+            return t->_view;
+        }
+    }
+    return t->_sampleView;
 }
 static VkComponentMapping vg_components_la(MTLTextureSwizzleChannels s) {
     const VkComponentSwizzle base[4] = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R,
@@ -1583,6 +1593,7 @@ id<MTLTexture> vg_texture_view(VGMTLTexture *p, MTLPixelFormat pf, MTLTextureTyp
 }
 id<MTLTexture> vg_texture_view_swz(VGMTLTexture *p, MTLPixelFormat pf, MTLTextureType type, NSRange levels, NSRange slices,
                                    MTLTextureSwizzleChannels swz) {
+    MTLTextureUsage parentUsage = p->_usage;
     while (p->_parent) {
         p = p->_parent;
     }
@@ -1652,7 +1663,7 @@ id<MTLTexture> vg_texture_view_swz(VGMTLTexture *p, MTLPixelFormat pf, MTLTextur
     t->_depth = MAX(p->_depth >> levels.location, 1u);
     t->_mips = levels.length;
     t->_layers = slices.length;
-    t->_usage = p->_usage;
+    t->_usage = parentUsage;
     t->_storage = p->_storage;
     return t;
 }

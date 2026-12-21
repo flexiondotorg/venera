@@ -473,10 +473,9 @@ VkDescriptorSet vg_write_set(VGMTLCommandBuffer *cmd, VkDescriptorSetLayout dsl,
                     layout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
                 }
             }
-            iinfo[i] = (VkDescriptorImageInfo){VK_NULL_HANDLE,
-                                               type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && tex->_sampleView ? tex->_sampleView
-                                                                                                          : tex->_view,
-                                               layout};
+            VkImageView view = type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && tex->_sampleView
+                                   ? vg_la_sample_view(tex) : tex->_view;
+            iinfo[i] = (VkDescriptorImageInfo){VK_NULL_HANDLE, view, layout};
             if (type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && slot == 3 && vg_mask_size(tex->_width, tex->_height) &&
                 !strcmp(getprogname(), "WindowServer") && vg_synclog()) {
                 VGMTLTexture *root = tex->_parent ?: tex;
