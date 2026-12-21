@@ -1,0 +1,63 @@
+Venera's change to NullMoth's metal2vulkan translator (LGPL-3.0-or-later, packaging/UPSTREAM's TRANSLATOR_COMMIT):
+resolve a Boolean OR with one true operand even if the other function constant is unset. Otherwise
+specialisation can omit a required fragment output and emit valid SPIR-V that writes no colour.
+
+--- a/translator/translator/src/meta/globals.rs
++++ b/translator/translator/src/meta/globals.rs
+@@ -397,6 +397,12 @@
+             .and_then(|rest| rest.strip_prefix(' '))
+             .map(|rest| (*opcode, rest))
+     }) {
++        // A true predicate enables the output even if the other function constant is unset.
++        if opcode == "or" && rest.starts_with("i1 ")
++            && rest.split(',').take(2).any(|arg| eval_int_operand(arg, env, globals) == Some(1))
++        {
++            return Some(StaticValue::Int(1));
++        }
+         let (lhs, rhs) = eval_binary_int(rest, env, globals)?;
+         let (width, mask) = integer_result_width_and_mask(rest)?;
+         let (lhs, rhs) = (lhs & mask, rhs & mask);
+--- a/translator/translator/src/native/tests/interface.rs
++++ b/translator/translator/src/native/tests/interface.rs
+@@ -65,4 +65,41 @@
+ #[test]
++fn a_true_disjunct_keeps_the_fragment_colour_store_with_an_unset_constant() {
++    let ll = r#"
++target triple = "spirv-unknown-vulkan1.2"
++@enabled.MTL_FC_INIT_0_b = internal addrspace(2) externally_initialized constant i8 undef
++@index.MTL_FC_INIT_1_h = internal addrspace(2) externally_initialized constant i8 undef
++@write = internal addrspace(2) global i8 0
++define internal void @init() section "air.static_init" {
++  %index = load i8, ptr addrspace(2) @index.MTL_FC_INIT_1_h
++  %first = icmp eq i8 %index, 0
++  %enabled = load i8, ptr addrspace(2) @enabled.MTL_FC_INIT_0_b
++  %active = icmp ne i8 %enabled, 0
++  %gate = or i1 %first, %active
++  %byte = zext i1 %gate to i8
++  store i8 %byte, ptr addrspace(2) @write
++  ret void
++}
++define <{ <4 x float> }> @frag() {
++  ret <{ <4 x float> }> zeroinitializer
++}
++!air.fragment = !{!0}
++!0 = !{ptr @frag, !1, !3}
++!1 = !{!2}
++!2 = !{!"air.function_constant", !4, !"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
++!3 = !{}
++!4 = !{ptr addrspace(2) @write, !"bool", !"write"}
++"#;
++    let spv = crate::translate_sanitized_native_specialized_with_options(
++        ll, Stage::Fragment, &std::env::temp_dir(), passes::TransformOptions::default(),
++        &[(0, vec![1])],
++    ).expect("specialised fragment");
++    let asm = disassemble(&spv).unwrap();
++    let output = asm.lines().find(|line| line.ends_with(" Location 0")).expect("colour output");
++    let id = output.split_whitespace().nth(1).unwrap();
++    assert!(asm.contains(&format!("OpStore {id} ")), "{asm}");
++}
++
++#[test]
+ fn a_static_phi_selects_the_specialised_vertex_buffer() {
+     let ll = r#"
+ target triple = "spirv-unknown-vulkan1.2"
