@@ -869,6 +869,7 @@ id<MTLComputePipelineState> vg_new_compute_pipeline_sd(id<MTLDevice> device, id<
         _serial = dispatch_queue_create("local.homelab.VirtioGPUMetal.completion",
                                         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
                                                                                 QOS_CLASS_USER_INTERACTIVE, 0));
+        [self setCompletionQueue:nil];
     }
     return self;
 }
@@ -876,10 +877,15 @@ id<MTLComputePipelineState> vg_new_compute_pipeline_sd(id<MTLDevice> device, id<
 // vg_waiting_on_handlers).
 static char kVGCompletionQueueKey;
 - (void)setCompletionQueue:(dispatch_queue_t)q {
-    _userCompletion = q;
-    if (q) {
-        dispatch_queue_set_specific(q, &kVGCompletionQueueKey, (__bridge void *)q, NULL);
+    // A handler can wait for a later command buffer on this queue. Order callbacks separately
+    // from fence waits and status updates so that the later command buffer can still finish.
+    if (!q) {
+        q = dispatch_queue_create("local.homelab.VirtioGPUMetal.handlers",
+                                  dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
+                                                                          QOS_CLASS_USER_INTERACTIVE, 0));
     }
+    _userCompletion = q;
+    dispatch_queue_set_specific(q, &kVGCompletionQueueKey, (__bridge void *)q, NULL);
 }
 - (uint64_t)vg_reserve {
     pthread_mutex_lock(&_order);
@@ -2043,11 +2049,8 @@ static void vg_surface_debug(VGMTLTexture *t, const uint8_t *p) {
 // Its turn on the queue: what commit leaves to the queue's order (the write-backs, the deferred work and the submit,
 // then the handlers), on the thread whose commit filled the last gap ahead of it -- its own, unless it waited.
 - (void)submitInOrder {
-    // Command buffers of a queue complete in queue order: when one's completed handler runs, every earlier one says
-    // Completed (or Error). Without a completion queue ours finish on a concurrent queue, and VFX (AvatarKit's Memoji,
-    // OpenSubdiv) saw its dependency command buffer still Scheduled from a later one's handler, called it failed, and
-    // drew no Memoji. Each one's completion waits for the one before it to have its status (not its handlers, which may
-    // wait for a later command buffer).
+    // Earlier command buffers must have their final status when a handler runs. Waiting for their
+    // handlers here would deadlock a handler that waits for this command buffer.
     if ([(NSObject *)self.commandQueue isKindOfClass:[VGMTLCommandQueue class]]) {
         VGMTLCommandQueue *cq = (VGMTLCommandQueue *)self.commandQueue;
         @synchronized(cq) {
@@ -2262,8 +2265,6 @@ static void vg_surface_debug(VGMTLTexture *t, const uint8_t *p) {
     } else {
         dispatch_group_leave(_scheduledHandled);
     }
-    // In order on the queue's serial queue when the caller named a completion queue; otherwise as before (a handler
-    // that waits for a later command buffer of the same queue must not deadlock behind it).
     uint64_t enqueued = profile && fence ? vg_now() : 0;
     dispatch_async(q && q->_userCompletion ? q->_serial : dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
         uint64_t started = enqueued ? vg_now() : 0;
