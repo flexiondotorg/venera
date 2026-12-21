@@ -27,7 +27,7 @@
 #include <mach/mach.h>
 #include <notify.h>
 #include <os/lock.h>
-#include <os/os_sync_wait_on_address.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <string.h>
@@ -38,6 +38,22 @@ static CFStringRef const kVgPending = CFSTR("VeneraPendingGeneration");
 static CFStringRef const kVgReaderWaits = CFSTR("VeneraReaderWakeEnabled");
 static const char kVgWriteBackNotification[] = "org.venera.metal.display-stream-writeback";
 static _Atomic uint32_t gWakeSequence;
+static pthread_mutex_t gWakeLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t gWakeCondition = PTHREAD_COND_INITIALIZER;
+
+// Ventura lacks os_sync_wait_on_address_with_timeout. Keep the sequence check
+// and the start of the wait atomic with respect to the notification callback.
+static BOOL vg_wait_for_wake(uint32_t expected, uint64_t ns) {
+    const struct timespec interval = {.tv_sec = ns / 1000000000ull, .tv_nsec = ns % 1000000000ull};
+    int result = 0;
+    pthread_mutex_lock(&gWakeLock);
+    if (atomic_load_explicit(&gWakeSequence, memory_order_acquire) == expected) {
+        result = pthread_cond_timedwait_relative_np(&gWakeCondition, &gWakeLock, &interval);
+    }
+    pthread_mutex_unlock(&gWakeLock);
+    return !result || result == EINTR || result == ETIMEDOUT;
+}
+
 static os_unfair_lock gWriterLock = OS_UNFAIR_LOCK_INIT;
 static int64_t gNextGeneration;
 
@@ -325,9 +341,7 @@ static kern_return_t vg_surface_lock_hook(IOSurfaceRef s, IOSurfaceLockOptions o
                     error = kIOReturnTimeout;
                     break;
                 }
-                if (os_sync_wait_on_address_with_timeout(&gWakeSequence, expected, sizeof(expected),
-                        OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, deadline - now) < 0 &&
-                    errno != EINTR && errno != ETIMEDOUT) {
+                if (!vg_wait_for_wake(expected, deadline - now)) {
                     error = kIOReturnTimeout;
                     break;
                 }
@@ -416,8 +430,10 @@ static BOOL vg_lockwait_wanted(void) {
 static uint32_t vg_lockwait_subscribe(int *token) {
     return notify_register_dispatch(kVgWriteBackNotification, token,
         dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(int _) {
+            pthread_mutex_lock(&gWakeLock);
             atomic_fetch_add_explicit(&gWakeSequence, 1, memory_order_release);
-            os_sync_wake_by_address_all(&gWakeSequence, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_NONE);
+            pthread_cond_broadcast(&gWakeCondition);
+            pthread_mutex_unlock(&gWakeLock);
         });
 }
 
@@ -499,9 +515,7 @@ BOOL vg_writeback_ready(IOSurfaceRef surface, uint32_t seed, uint64_t deadline) 
             continue;   // recheck after registration, before waiting
         }
         // Sandboxed writers need not be able to post. Recheck the predicate even without a wake.
-        if (os_sync_wait_on_address_with_timeout(&gWakeSequence, expected, sizeof(expected),
-                OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, MIN(deadline - now, 100000000ull)) < 0 &&
-            errno != EINTR && errno != ETIMEDOUT) {
+        if (!vg_wait_for_wake(expected, MIN(deadline - now, 100000000ull))) {
             return NO;
         }
     }
