@@ -1109,7 +1109,7 @@ static BOOL vg_passlog(void) {
             uint32_t b = _pso->_fb[k].binding;
             if (_pso->_fb[k].type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && b >= 32 && b < 32 + kVGMaxTextureSlots) {
                 VGMTLTexture *tx = _ft.tex[b - 32];
-                if (b == 35 && tx && tx->_la && tx->_width == 100 && tx->_height == 94 &&
+                if (b == 35 && tx && vg_mask_size(tx->_width, tx->_height) &&
                     !strcmp(getprogname(), "WindowServer") && vg_synclog()) {
                     vglog("synclog mask draw: cb %p tex %p pso %p %s fragment %s", _owner, tx, _pso,
                           _pso->_name.UTF8String, _pso->_maskSHA[0] ? _pso->_maskSHA : "untraced");

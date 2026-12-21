@@ -477,7 +477,7 @@ VkDescriptorSet vg_write_set(VGMTLCommandBuffer *cmd, VkDescriptorSetLayout dsl,
                                                type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && tex->_sampleView ? tex->_sampleView
                                                                                                           : tex->_view,
                                                layout};
-            if (type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && slot == 3 && tex->_width == 100 && tex->_height == 94 &&
+            if (type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && slot == 3 && vg_mask_size(tex->_width, tex->_height) &&
                 !strcmp(getprogname(), "WindowServer") && vg_synclog()) {
                 VGMTLTexture *root = tex->_parent ?: tex;
                 vglog("synclog mask bind: cb %p t3 binding %u surface %u tex %p root %p image %p view %p pf%lu vk%d",

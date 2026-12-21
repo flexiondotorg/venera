@@ -179,6 +179,9 @@ int vg_spirv_bindings(NSData *spv, uint32_t set, vg_binding *out, int max, NSStr
 NSData *vg_spirv_retarget_set(NSData *spv, uint32_t newSet);
 NSData *vg_spirv_alpha_to_green(NSData *spv, uint32_t locations);   // outputs at those locations store (r, a, b, a)
 void vg_texture_make_la(VGMTLTexture *t);   // an LA surface's texture: sampled (L, L, L, A) (VGMTLTexture.m)
+static inline BOOL vg_mask_size(NSUInteger width, NSUInteger height) {
+    return (width == 100 && height == 94) || (width == 90 && height == 80);
+}
 BOOL vg_spirv_has_push_constants(NSData *spv);   // DescriptorSet 0 -> newSet (NV's fragment move)
 
 @interface VGMTLCommandBuffer : NSObject <MTLCommandBuffer> {

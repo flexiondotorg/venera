@@ -120,7 +120,7 @@ static VkComponentMapping vg_components_la(MTLTextureSwizzleChannels s) {
 }
 
 static BOOL vg_mask_log(NSUInteger width, NSUInteger height) {
-    return width == 100 && height == 94 && !strcmp(getprogname(), "WindowServer") && vg_synclog();
+    return vg_mask_size(width, height) && !strcmp(getprogname(), "WindowServer") && vg_synclog();
 }
 
 static void vg_mask_view(VGMTLTexture *t, VkImageView view, const VkImageViewCreateInfo *vci) {
