@@ -1073,6 +1073,28 @@ VkBuffer vg_vkbuffer(id<MTLBuffer> b) {
     if (_pso->_noop) {
         return;   // a [[stage_in]] kernel (see its pipeline)
     }
+    // Sequoia 24H326: check the source transform used to sample odd columns of a 4:2:2 image.
+    if (vg_calltrace() && _t.buf[0] && [_pso->_name isEqualToString:@"VTMTSComputeFunction"]) {
+        const vg_buffer *b = NULL;
+        for (int i = 0; i < _owner->_narena; i++) {
+            if (_owner->_arena[i].buffer == _t.buf[0]) {
+                b = &_owner->_arena[i];
+            }
+        }
+        for (id obj in _owner->_keep) {
+            if ([obj isKindOfClass:[VGMTLBuffer class]] && ((VGMTLBuffer *)obj)->_b.buffer == _t.buf[0]) {
+                b = &((VGMTLBuffer *)obj)->_b;
+            }
+        }
+        VkDeviceSize offset = _t.off[0];
+        if (b && b->map && offset <= _len[0] && _len[0] <= b->size && _len[0] - offset >= 56) {
+            float m[6];
+            memcpy(m, (const uint8_t *)b->map + offset + 32, sizeof(m));
+            vglog("affine0: %a %a %a %a %a %a", m[0], m[1], m[2], m[3], m[4], m[5]);
+        } else {
+            vglog("affine0: no mapped input");
+        }
+    }
     uint32_t grid[3] = {(uint32_t)threads.width, (uint32_t)threads.height, (uint32_t)threads.depth};
     uint32_t nominal[3] = {(uint32_t)tptg.width, (uint32_t)tptg.height, (uint32_t)tptg.depth};
     if (!grid[0] || !grid[1] || !grid[2]) {
