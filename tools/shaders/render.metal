@@ -54,6 +54,7 @@ kernel void pattern(texture2d<float, access::write> out [[texture(0)]], uint2 gi
     }
 }
 
+#ifndef VG_FETCH_SIDECAR
 // Framebuffer fetch ([[color(0)]]): Core Animation's shaders read the destination this way (stage 5b).
 fragment float4 fetch_swap_fragment(VOut in [[stage_in]], float4 dst [[color(0)]]) {
     return float4(dst.b, dst.g, dst.r, 1.0);
@@ -61,3 +62,4 @@ fragment float4 fetch_swap_fragment(VOut in [[stage_in]], float4 dst [[color(0)]
 fragment float4 fetch_half_fragment(VOut in [[stage_in]], float4 dst [[color(0)]]) {
     return dst * 0.5;
 }
+#endif

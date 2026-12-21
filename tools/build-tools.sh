@@ -42,7 +42,15 @@ $CC -fobjc-arc -Wno-deprecated-declarations -framework Foundation -framework Met
 $CC -fobjc-arc -framework Foundation -framework Metal -framework QuartzCore -framework CoreGraphics -framework ImageIO tools/carender.m -o build/carender
 $CC -fobjc-arc -framework Cocoa -framework Metal -framework QuartzCore -framework IOSurface -framework ImageIO tools/mtlwindow.m -o build/mtlwindow
 for s in compute render; do
-  xcrun metal -target air64-apple-macos${MACOS_MIN:-26.0} -c tools/shaders/$s.metal -o build/$s.air && xcrun metallib build/$s.air -o build/$s.metallib
+  flags=()
+  if [[ $s == render && ${MACOS_MIN:-26.0} == 10.* ]]; then
+    # macOS 10.x rejects fragment colour inputs. Keep the fetch test in a separate library.
+    xcrun metal -target air64-apple-macos11.0 -c tools/shaders/render.metal -o build/fetch.air
+    xcrun metallib build/fetch.air -o build/fetch.metallib
+    flags=(-DVG_FETCH_SIDECAR)
+  fi
+  xcrun metal -target air64-apple-macos${MACOS_MIN:-26.0} $flags -c tools/shaders/$s.metal -o build/$s.air
+  xcrun metallib build/$s.air -o build/$s.metallib
 done
 file build/vgputest build/vkprobe build/vkexec build/acceltest build/llvmprobe build/mtlprobe build/mtlcompute
 $CC -fobjc-arc -framework Foundation -framework VideoToolbox -framework CoreMedia -framework CoreVideo tools/vtenc.m -framework IOSurface -framework AVFoundation -o build/vtenc

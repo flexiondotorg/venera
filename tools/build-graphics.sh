@@ -77,6 +77,10 @@ for tool in "${tools[@]}"; do codesign -f -s - "$tool"; done
 bash ../../tools/triangle/build.sh fixtures/triangle
 tools+=(fixtures/triangle/control/triangle fixtures/triangle/{cli.bundle,triangle.app}/Contents/MacOS/triangle)
 cp ../{compute,render}.metallib ../../tools/apptest/{gpu-page,canvas-colors}.html fixtures/
+if [[ $MACOS_MIN == 10.* ]]; then
+  cp ../fetch.metallib fixtures/
+  echo 'Framebuffer fetch fixture deployment target 11.0' >> ../../dist/manifest.txt
+fi
 
 bundle=payload/GPUBundles/VirtioGPUMetal.bundle
 for kext in payload/OpenCore/VirtioGPU.kext payload/Extensions/VirtioGPU{Framebuffer,Accel}.kext; do

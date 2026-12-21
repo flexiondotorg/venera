@@ -98,7 +98,8 @@ int main(int argc, char **argv) {
         }
         printf("device: %s\n", dev.name.UTF8String);
         NSError *err = nil;
-        lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:argc > 1 ? @(argv[1]) : @"render.metallib"] error:&err];
+        NSURL *url = [NSURL fileURLWithPath:argc > 1 ? @(argv[1]) : @"render.metallib"];
+        lib = [dev newLibraryWithURL:url error:&err];
         if (!lib) {
             printf("library: %s\n", err.localizedDescription.UTF8String);
             return 1;
@@ -231,8 +232,15 @@ int main(int argc, char **argv) {
         }
 
         // 5b. Framebuffer fetch: two draws in one pass, each reading what the pass holds ([[color(0)]]).
-        id<MTLRenderPipelineState> pSwap = pipeline(@"tri_vertex", @"fetch_swap_fragment", nil, NO);
-        id<MTLRenderPipelineState> pHalf = pipeline(@"tri_vertex", @"fetch_half_fragment", nil, NO);
+        id<MTLLibrary> render = lib;
+#if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 110000
+        NSURL *fetch = [url.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"fetch.metallib"];
+        lib = [dev newLibraryWithURL:fetch error:&err];
+        printf("framebuffer fetch library (macOS 11.0): %s\n", lib ? "loaded" : err.localizedDescription.UTF8String);
+#endif
+        id<MTLRenderPipelineState> pSwap = lib ? pipeline(@"tri_vertex", @"fetch_swap_fragment", nil, NO) : nil;
+        id<MTLRenderPipelineState> pHalf = lib ? pipeline(@"tri_vertex", @"fetch_half_fragment", nil, NO) : nil;
+        lib = render;
         if (pSwap && pHalf) {
             Vtx v[3] = {{{-3, -1}, {0, 0}, {1, 1, 1, 1}}, {{1, 3}, {0, 0}, {1, 1, 1, 1}}, {{1, -1}, {0, 0}, {1, 1, 1, 1}}};
             float zero[2] = {0, 0};
