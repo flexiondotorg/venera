@@ -20,6 +20,8 @@ jobs:
             suffix: -big-sur
           - target: '10.15'
             suffix: -catalina
+          - target: '10.14'
+            suffix: -mojave-user-preflight
     runs-on: macos-15
     env:
       MACOS_MIN: ${{ matrix.target }}

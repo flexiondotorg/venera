@@ -58,7 +58,7 @@ mesa/build-mesa.sh
 [[ $(<"$MESA_DIR/VERSION") == "$MESA_VERSION" ]]
 "$MESA_DIR/.venv/bin/pip" freeze >> dist/manifest.txt
 shasum -a 256 "$MESA_DIR/include/vulkan/vulkan_core.h" >> dist/manifest.txt
-tools/build.sh
+if [[ $MACOS_MIN != 10.14 ]]; then tools/build.sh; fi
 tools/build-translator.sh
 cmp "$NVSRC/translator/wrapper/Cargo.lock" build/translator-src/translator/wrapper/Cargo.lock
 tools/build-metal.sh
@@ -68,8 +68,19 @@ xcrun clang -arch x86_64 -mmacosx-version-min=10.14 -std=c11 -O2 -Wall -Wextra -
 xcrun clang -arch x86_64 -mmacosx-version-min=10.14 -O2 -Wall -fobjc-arc \
   -framework Foundation -framework Metal -framework IOSurface tools/mtlhandoff.m -o build/mtlhandoff
 shasum -a 256 tools/vkmem.c tools/mtlhandoff.m tools/triangle/* >> dist/manifest.txt
-bash packaging/graphics.sh "$PWD/build/Venera-graphics"
-cd build/Venera-graphics
+if [[ $MACOS_MIN == 10.14 ]]; then
+  kit=Venera-mojave-user-preflight
+  mkdir -p "build/$kit"/{payload/GPUBundles,licenses}
+  cp -R build/VirtioGPUMetal.bundle "build/$kit/payload/GPUBundles/"
+  cp VERSION LICENSE NOTICE.md "build/$kit/"
+  cp vendor/nullmoth/LICENSE "build/$kit/licenses/NullMoth-PolyForm-Noncommercial-1.0.0.txt"
+  cp "$MESA/docs/license.rst" "build/$kit/licenses/Mesa-license.rst"
+  echo 'Mojave user-space preflight only. No kernel extensions or installer.' | tee "build/$kit/README.txt" >> dist/manifest.txt
+else
+  kit=Venera-graphics
+  bash packaging/graphics.sh "$PWD/build/$kit"
+fi
+cd "build/$kit"
 mkdir fixtures
 cp ../{vgputest,vkprobe,vkexec,vkmem,acceltest,blobtest,dragtest,modetest,teartest,pngdiff,wininfo,citest,carender} ../mtl* fixtures/
 tools=(fixtures/*)
@@ -83,15 +94,19 @@ if [[ $MACOS_MIN == 10.* ]]; then
 fi
 
 bundle=payload/GPUBundles/VirtioGPUMetal.bundle
-for kext in payload/OpenCore/VirtioGPU.kext payload/Extensions/VirtioGPU{Framebuffer,Accel}.kext; do
-  codesign --verify --strict "$kext"
-done
+binaries=("$bundle"/Contents/{MacOS/*,Resources/*.dylib} "${tools[@]}")
+if [[ $MACOS_MIN != 10.14 ]]; then
+  for kext in payload/OpenCore/VirtioGPU.kext payload/Extensions/VirtioGPU{Framebuffer,Accel}.kext; do
+    codesign --verify --strict "$kext"
+  done
+  binaries=(payload/{OpenCore,Extensions}/*.kext/Contents/MacOS/* "${binaries[@]}")
+fi
 codesign --verify --strict "$bundle"
 for lib in libvulkan_virtio.dylib libnvmtl_translate.dylib; do
   cmp "../VirtioGPUMetal.bundle/Contents/Resources/$lib" "$bundle/Contents/Resources/$lib"
 done
 
-for binary in payload/{OpenCore,Extensions}/*.kext/Contents/MacOS/* "$bundle"/Contents/{MacOS/*,Resources/*.dylib} "${tools[@]}"; do
+for binary in "${binaries[@]}"; do
   echo "Checking $binary"
   lipo "$binary" -verify_arch x86_64
   case "$binary" in
@@ -102,6 +117,7 @@ for binary in payload/{OpenCore,Extensions}/*.kext/Contents/MacOS/* "$bundle"/Co
     file "$binary"
     shasum -a 256 "$binary"
     otool -l "$binary" | awk '
+      $1 == "cmd" && $2 ~ /^LC_DYLD_/ {print}
       /cmd LC_(BUILD_VERSION|VERSION_MIN_MACOSX|RPATH)$/ {n=6}
       n>0 {print; n--}
       $1 == "path" && $2 ~ /^\// && $2 !~ /^\/(usr\/lib|System\/Library)\// {exit 1}'
@@ -126,7 +142,15 @@ if [[ $MACOS_MIN == 10.15 ]]; then
   grep -Fq '__ZN22IOGraphicsAccelerator231_RESERVEDIOGraphicsAccelerator1Ev' ../../dist/imports.txt
   shasum -a 256 ../obj/VirtioGPUAccel/vg_tahoe_fwd.h >> ../../dist/manifest.txt
 fi
+if [[ $MACOS_MIN == 10.14 ]]; then
+  awk -v count="${#binaries[@]}" '
+    $1 == "minos" && $2 == "10.14" {ok++}
+    $2 == "LC_DYLD_CHAINED_FIXUPS" || $2 == "LC_DYLD_EXPORTS_TRIE" {print; bad=1}
+    END {exit (bad || ok != count)}' ../../dist/manifest.txt
+  grep -Fq '_kIOMasterPortDefault' ../../dist/imports.txt
+  if grep -F '_kIOMainPortDefault' ../../dist/imports.txt; then exit 1; fi
+fi
 find . -type f -print0 | xargs -0 shasum -a 256 > ../SHA256SUMS
 mv ../SHA256SUMS .
 shasum -a 256 -c SHA256SUMS
-COPYFILE_DISABLE=1 tar -czf "../../dist/Venera-graphics-$GITHUB_SHA${ARCHIVE_SUFFIX:-}.tar.gz" -C .. Venera-graphics
+COPYFILE_DISABLE=1 tar -czf "../../dist/Venera-graphics-$GITHUB_SHA${ARCHIVE_SUFFIX:-}.tar.gz" -C .. "$kit"
