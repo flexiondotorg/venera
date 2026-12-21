@@ -2048,6 +2048,13 @@ id<MTLTexture> vg_new_surface_texture(id<MTLDevice> device, MTLTextureDescriptor
     // CPU copy between them, and the Memoji picker's stickers came out striped and mixed up. A regrouping into
     // normalized or float texels stays refused (VideoToolbox's 10-bit copy into RGBA16Unorm texels came out wrong).
     size_t eb = IOSurfaceGetBytesPerElementOfPlane(surface, plane);
+    if (eb != f->bytes && vg_calltrace()) {
+        vglog("regroup: sid=%u fourcc=%08x plane=%lu/%zu surface=%zux%zu eb=%zu bpr=%zu alloc=%zu "
+              "pf=%lu texture=%lux%lu usage=0x%lx",
+              IOSurfaceGetID(surface), (unsigned)IOSurfaceGetPixelFormat(surface), (unsigned long)plane,
+              IOSurfaceGetPlaneCount(surface), sw, sh, eb, bpr, IOSurfaceGetAllocSize(surface),
+              (unsigned long)d.pixelFormat, (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.usage);
+    }
     BOOL fits = eb == f->bytes ? d.width <= sw
                                : (vg_format_is_integer(d.pixelFormat) && eb && d.width * f->bytes <= sw * eb);
     if (!fits || d.height > sh || bpr % f->bytes) {
