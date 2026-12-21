@@ -28,8 +28,10 @@
 #include <notify.h>
 #include <os/lock.h>
 #include <os/os_sync_wait_on_address.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <string.h>
+#include <unistd.h>
 #import "objects.h"
 
 static CFStringRef const kVgPending = CFSTR("VeneraPendingGeneration");
@@ -417,6 +419,92 @@ static uint32_t vg_lockwait_subscribe(int *token) {
             atomic_fetch_add_explicit(&gWakeSequence, 1, memory_order_release);
             os_sync_wake_by_address_all(&gWakeSequence, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_NONE);
         });
+}
+
+// IOSurfaceLock advances the seed before the CPU copy. A separate key per write keeps overlapping
+// submissions, including writers in different processes, from clearing each other's publication.
+static NSString *const kVgWriting = @"VeneraWriting.";
+static NSString *const kVgInvalidSeed = @"VeneraInvalidSeed";
+
+NSString *vg_writeback_begin(IOSurfaceRef surface) {
+    static _Atomic uint64_t serial;
+    NSString *key = [NSString stringWithFormat:@"%@%d.%llu", kVgWriting, getpid(),
+                              (unsigned long long)atomic_fetch_add(&serial, 1)];
+    NSNumber *started = @(vg_now());
+    IOSurfaceSetValue(surface, (__bridge CFStringRef)key, (__bridge CFNumberRef)started);
+    id published = CFBridgingRelease(IOSurfaceCopyValue(surface, (__bridge CFStringRef)key));
+    if (![published isEqual:started]) {
+        IOSurfaceRemoveValue(surface, (__bridge CFStringRef)key);
+        return nil;
+    }
+    return key;
+}
+
+void vg_writeback_end(IOSurfaceRef surface, NSString *key, BOOL invalid) {
+    // A cancelled submit never touched the pixels. A failed unlock can leave an unreadable new seed.
+    if (invalid) {
+        NSNumber *seed = @(IOSurfaceGetSeed(surface));
+        IOSurfaceSetValue(surface, (__bridge CFStringRef)kVgInvalidSeed, (__bridge CFNumberRef)seed);
+        id invalidSeed = CFBridgingRelease(IOSurfaceCopyValue(surface, (__bridge CFStringRef)kVgInvalidSeed));
+        if (![invalidSeed isEqual:seed]) {
+            return;   // leave the publication in place rather than advertise a failed copy
+        }
+    }
+    IOSurfaceRemoveValue(surface, (__bridge CFStringRef)key);
+    notify_post(kVgWriteBackNotification);
+}
+
+BOOL vg_writeback_ready(IOSurfaceRef surface, uint32_t seed, uint64_t deadline) {
+    BOOL subscribed = NO;
+    for (;;) {
+        uint32_t expected = atomic_load_explicit(&gWakeSequence, memory_order_acquire);
+        NSDictionary *values = CFBridgingRelease(IOSurfaceCopyAllValues(surface));
+        if ([values[kVgInvalidSeed] isEqual:@(seed)]) {
+            return NO;
+        }
+        NSString *pending = nil;
+        pid_t writer = 0;
+        for (NSString *key in values) {
+            if ([key isKindOfClass:[NSString class]] && [key hasPrefix:kVgWriting]) {
+                writer = [key substringFromIndex:kVgWriting.length].intValue;
+                if (writer > 0 && writer != getpid() && [values[key] isKindOfClass:[NSNumber class]]) {
+                    pending = key;
+                    break;
+                }
+            }
+        }
+        if (!pending || !deadline) {
+            return !pending;
+        }
+        // Limit both the whole pull and repeated waits for one abandoned write. A slow writer's
+        // eventual unlock removes its key, so the next pull can still accept the frame.
+        uint64_t now = vg_now(), started = [values[pending] unsignedLongLongValue];
+        if (now >= deadline || (now >= started && now - started >= 1000000000ull)) {
+            if (kill(writer, 0) < 0 && errno == ESRCH) {
+                // It could have finished and exited after our snapshot.
+                id current = CFBridgingRelease(IOSurfaceCopyValue(surface, (__bridge CFStringRef)pending));
+                if ([current isEqual:values[pending]]) {
+                    vg_writeback_end(surface, pending, YES);
+                }
+            }
+            return NO;
+        }
+        if (!subscribed) {
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{
+                int token;
+                vg_lockwait_subscribe(&token);
+            });
+            subscribed = YES;
+            continue;   // recheck after registration, before waiting
+        }
+        // Sandboxed writers need not be able to post. Recheck the predicate even without a wake.
+        if (os_sync_wait_on_address_with_timeout(&gWakeSequence, expected, sizeof(expected),
+                OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, MIN(deadline - now, 100000000ull)) < 0 &&
+            errno != EINTR && errno != ETIMEDOUT) {
+            return NO;
+        }
+    }
 }
 
 __attribute__((constructor)) static void vg_lockwait_init(void) {

@@ -51,12 +51,11 @@ id<MTLBuffer> vg_new_buffer_nocopy(id<MTLDevice> device, void *pointer, NSUInteg
     MTLTextureUsage _usage;
     MTLStorageMode _storage;
     id<MTLDevice> _dev;
-    // IOSurface-backed (stage 4d): the image is a private GPU copy; _staging is laid out like the surface's plane.
+    // IOSurface-backed (stage 4d): the image is a private GPU copy.
     IOSurfaceRef _surface;
     NSUInteger _plane, _surfaceBpr;
     uint32_t _syncedSeed;   // the surface seed the image matches (after a pull or our own copy-out)
     BOOL _neverSynced;
-    vg_buffer _staging;
     // The other images of the same surface plane in this process (a regrouping into other texels, another size): a
     // VGSurfaceGroup, and the group's write generation this image holds (round 23). A sibling behind the newest GPU
     // write is copied from it on the GPU before it is used (vg_surface_pull), not from the surface's CPU copy.
@@ -117,6 +116,10 @@ void vg_surface_siblings_synced(VGMTLTexture *t, uint32_t before, uint32_t seed)
 // A reader that waits for pending writes has tagged t's surface (VGMTLLockWait.m); mark or clear "write pending".
 BOOL vg_lockwait_begin(VGMTLTexture *t);
 void vg_lockwait_end(VGMTLTexture *t, BOOL written);
+// Metal pulls wait for foreign writes only. A zero deadline tests readiness without waiting.
+NSString *vg_writeback_begin(IOSurfaceRef surface);
+void vg_writeback_end(IOSurfaceRef surface, NSString *key, BOOL invalid);
+BOOL vg_writeback_ready(IOSurfaceRef surface, uint32_t seed, uint64_t deadline);
 // Records that `cmd` writes texture `t`: a surface texture is copied back to its IOSurface when `cmd` completes.
 void vg_cmd_wrote(id cmd, VGMTLTexture *t);
 void vg_cmd_wrote_rect(id cmd, VGMTLTexture *t, int32_t x0, int32_t y0, int32_t x1, int32_t y1);
@@ -184,7 +187,7 @@ BOOL vg_spirv_has_push_constants(NSData *spv);   // DescriptorSet 0 -> newSet (N
     dispatch_group_t _scheduledHandled;   // left once its scheduled handlers have run (waitUntilScheduled)
     dispatch_group_t _completedHandled;   // left once its completed handlers have run (waitUntilCompleted)
     NSMutableData *_pendingOwned;
-    NSMapTable *_streamWriteBacks;   // separate staging for surfaces handed over before write-back
+    NSMapTable *_writeBacks;   // one staging buffer and publication per in-flight surface write
     int _timePair;   // GPU timestamps (5c), -1 when off
     BOOL _present;          // committed by commitAndWaitUntilSubmitted (Core Animation's display frames)
     BOOL _allTwinned;       // every IOSurface it wrote got a twin copy: waiting for the GPU is enough

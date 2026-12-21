@@ -898,6 +898,8 @@ BOOL vg_one_shot(void (^record)(VkCommandBuffer cb)) {
 
 // ---- MTLTexture --------------------------------------------------------------------------------------------------
 
+os_unfair_lock gVgSurfaceSync = OS_UNFAIR_LOCK_INIT;
+
 @implementation VGMTLTexture
 @synthesize label = _label;
 - (kern_return_t)setOwnerWithIdentity:(task_id_token_t)identity { return KERN_SUCCESS; }   // memory accounting (5d)
@@ -913,7 +915,6 @@ BOOL vg_one_shot(void (^record)(VkCommandBuffer cb)) {
     if (_surface) {
         CFRelease(_surface);
     }
-    vg_staging_put(&_staging);   // back to the pool (5c round 6)
     if (_view) {
         gVk.vkDestroyImageView(gVk.device, _view, NULL);
     }
@@ -1048,14 +1049,28 @@ BOOL vg_one_shot(void (^record)(VkCommandBuffer cb)) {
           bytesPerRow:(NSUInteger)bpr {
     if (_surface && level == 0) {   // the surface is the truth for its texture: write it, then the image follows
         const NSUInteger px = vg_format_of(_pixelFormat)->bytes;
-        IOSurfaceLock(_surface, 0, NULL);
+        NSString *publication = vg_writeback_begin(_surface);
+        if (!publication) {
+            vglog("replaceRegion: could not publish IOSurface write");
+            return;
+        }
+        os_unfair_lock_lock(&gVgSurfaceSync);
+        if (IOSurfaceLock(_surface, 0, NULL) != KERN_SUCCESS) {
+            os_unfair_lock_unlock(&gVgSurfaceSync);
+            vg_writeback_end(_surface, publication, NO);
+            return;
+        }
         uint8_t *base = IOSurfaceGetBaseAddressOfPlane(_surface, _plane);
         for (NSUInteger y = 0; y < region.size.height; y++) {
             memcpy(base + (region.origin.y + y) * _surfaceBpr + region.origin.x * px, (const uint8_t *)bytes + y * bpr,
                    region.size.width * px);
         }
-        IOSurfaceUnlock(_surface, 0, NULL);
-        vg_surface_pull(self);
+        kern_return_t unlocked = IOSurfaceUnlock(_surface, 0, NULL);
+        vg_writeback_end(_surface, publication, unlocked != KERN_SUCCESS);
+        os_unfair_lock_unlock(&gVgSurfaceSync);
+        if (unlocked == KERN_SUCCESS) {
+            vg_surface_pull(self);
+        }
         return;
     }
     [self copyRegion:region level:level slice:0 bytes:(void *)bytes bytesPerRow:bpr bytesPerImage:0 toImage:YES];
@@ -1576,8 +1591,7 @@ id<MTLTexture> vg_texture_view_swz(VGMTLTexture *p, MTLPixelFormat pf, MTLTextur
     return t;
 }
 
-os_unfair_lock gVgSurfaceSync = OS_UNFAIR_LOCK_INIT;
-static void vg_surface_pull_locked(VGMTLTexture *t);
+static kern_return_t vg_surface_pull_locked(VGMTLTexture *t, uint32_t seed);
 static void vg_sibling_sync_locked(VGMTLTexture *t);
 static BOOL vg_siblings_on(void);
 
@@ -1619,10 +1633,25 @@ void vg_surface_pull(VGMTLTexture *t) {
     // One lock for every surface's sync state (round 21): a write-back takes it from reading the seed to recording
     // the one its unlock made, so this check never sees the seed its write lock bumped before it is recorded (that
     // half-done state read as someone else's write, and the pull it caused put an older frame over a newer one).
-    os_unfair_lock_lock(&gVgSurfaceSync);
-    vg_surface_pull_locked(t);
-    vg_sibling_sync_locked(t);
-    os_unfair_lock_unlock(&gVgSurfaceSync);
+    // Even a cached seed can have a foreign GPU write pending. Never wait under the local lock:
+    // our own completions need it. Sample the seed before checking publications so that a writer
+    // starting and finishing between that check and the end of memcpy cannot slip through.
+    uint64_t deadline = vg_now() + 1000000000ull;
+    do {
+        uint32_t seed = IOSurfaceGetSeed(t->_surface);
+        if (!vg_writeback_ready(t->_surface, seed, deadline)) {
+            return;
+        }
+        os_unfair_lock_lock(&gVgSurfaceSync);
+        kern_return_t result = vg_surface_pull_locked(t, seed);
+        if (result == KERN_SUCCESS) {
+            vg_sibling_sync_locked(t);
+        }
+        os_unfair_lock_unlock(&gVgSurfaceSync);
+        if (result != kIOReturnNotReady) {
+            return;
+        }
+    } while (vg_now() < deadline);
 }
 
 void vg_surface_gpu_wrote(VGMTLTexture *t) {
@@ -1715,15 +1744,18 @@ static void vg_sibling_sync_locked(VGMTLTexture *t) {
     t->_gpuGen = n->_gpuGen;
 }
 
-static void vg_surface_pull_locked(VGMTLTexture *t) {
-    uint32_t seed = IOSurfaceGetSeed(t->_surface);
-    if (!t->_neverSynced && seed == t->_syncedSeed) {
-        return;
+static kern_return_t vg_surface_pull_locked(VGMTLTexture *t, uint32_t seed) {
+    if (seed != IOSurfaceGetSeed(t->_surface)) {
+        return kIOReturnNotReady;
     }
-    if (!t->_neverSynced && vg_surface_tagged(t, seed)) {   // the other process's GPU frame, already in our image (5d)
+    if (!t->_neverSynced && seed == t->_syncedSeed) {
+        return KERN_SUCCESS;
+    }
+    if ((!t->_neverSynced || t->_shareImported) && vg_surface_tagged(t, seed)) {
+        t->_neverSynced = NO;   // the other process's GPU frame, already in our image (5d)
         t->_syncedSeed = seed;
         vg_perf(VG_PERF_PULL_COPY, 0, 0);
-        return;
+        return KERN_SUCCESS;
     }
     const vg_format *f = vg_format_of(t->_pixelFormat);
     NSUInteger rows = t->_height;
@@ -1734,15 +1766,26 @@ static void vg_surface_pull_locked(VGMTLTexture *t) {
               (unsigned long)t->_height, seed, t->_syncedSeed, t->_neverSynced ? ", new" : "");
     }
     // The surface's bytes go into a staging buffer of their own now; the GPU copy waits for the next submit (5c: it
-    // was a one-shot, ~9 ms of WindowServer's time per pulled frame). t->_staging stays the write-back's.
+    // was a one-shot, ~9 ms of WindowServer's time per pulled frame).
     uint64_t t0 = vg_now();
     vg_buffer up;
     if (vg_staging_get(t->_surfaceBpr * rows, &up)) {
-        return;
+        return kIOReturnNoMemory;
     }
-    IOSurfaceLock(t->_surface, kIOSurfaceLockReadOnly, &seed);
+    uint32_t lockedSeed;
+    if (IOSurfaceLock(t->_surface, kIOSurfaceLockReadOnly, &lockedSeed) != KERN_SUCCESS) {
+        vg_staging_put(&up);
+        return KERN_FAILURE;
+    }
     memcpy(up.map, IOSurfaceGetBaseAddressOfPlane(t->_surface, t->_plane), t->_surfaceBpr * rows);
-    IOSurfaceUnlock(t->_surface, kIOSurfaceLockReadOnly, NULL);
+    if (IOSurfaceUnlock(t->_surface, kIOSurfaceLockReadOnly, NULL) != KERN_SUCCESS) {
+        vg_staging_put(&up);
+        return KERN_FAILURE;
+    }
+    if (lockedSeed != seed || IOSurfaceGetSeed(t->_surface) != seed || !vg_writeback_ready(t->_surface, seed, 0)) {
+        vg_staging_put(&up);
+        return kIOReturnNotReady;
+    }
     vg_perf(VG_PERF_PULL_COPY, t->_surfaceBpr * rows, vg_now() - t0);
     VkBufferImageCopy c = {0, (uint32_t)(t->_surfaceBpr / f->bytes), (uint32_t)rows,
                            {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0},
@@ -1779,6 +1822,7 @@ static void vg_surface_pull_locked(VGMTLTexture *t) {
     }
     t->_syncedSeed = seed;
     t->_neverSynced = NO;
+    return KERN_SUCCESS;
 }
 
 id<MTLTexture> vg_new_buffer_texture(id<MTLBuffer> buffer, MTLTextureDescriptor *d, NSUInteger offset, NSUInteger bpr) {
@@ -2053,10 +2097,6 @@ id<MTLTexture> vg_new_surface_texture(id<MTLDevice> device, MTLTextureDescriptor
     t->_plane = plane;
     t->_surfaceBpr = bpr;
     t->_neverSynced = YES;
-    if (t->_shareImported && vg_surface_tagged(t, IOSurfaceGetSeed(surface))) {
-        t->_neverSynced = NO;   // the creator's image holds what the surface does: nothing to pull
-        t->_syncedSeed = IOSurfaceGetSeed(surface);
-    }
     os_unfair_lock_lock(&gVgSurfaceSync);
     [group->roots addObject:t];
     t->_group = group;

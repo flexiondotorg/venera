@@ -1443,15 +1443,16 @@ static BOOL vg_surface_is_scanout(VGMTLTexture *t) {
     return t->_scanout == 1;
 }
 
-// A later submit may use the same texture's staging buffer while an opted-in reader waits for this frame.
-@interface VGStreamWriteBack : NSObject {
+// A later submit must not overwrite staging while the CPU copies this frame.
+@interface VGWriteBack : NSObject {
 @public
     vg_buffer staging;
-    BOOL copied;
+    NSString *publication;
+    BOOL stream, copied;
 }
 @end
 
-@implementation VGStreamWriteBack
+@implementation VGWriteBack
 - (void)dealloc {
     if (staging.buffer) {
         vg_staging_put(&staging);
@@ -1739,7 +1740,7 @@ static void vg_events_wait(NSArray *waits) {
 // Debugging (flag file /Library/GPUBundles/VirtioGPUMetal-dumpsurf): what each written surface holds, logged, and
 // its pixels saved into the translation cache's folder (raw, 4 bytes a pixel) for the first 40.
 NSString *vg_disk_dir(void);
-static void vg_surface_debug(VGMTLTexture *t) {
+static void vg_surface_debug(VGMTLTexture *t, const uint8_t *p) {
     static int on = -1, n;
     static uint64_t checked;
     uint64_t now = vg_now();
@@ -1757,7 +1758,6 @@ static void vg_surface_debug(VGMTLTexture *t) {
         return;
     }
     n++;
-    const uint8_t *p = t->_staging.map;
     size_t w = t->_width, h = t->_height, bpr = t->_surfaceBpr, opaque = 0;
     uint64_t sum[4] = {0};
     for (size_t y = 0; y < h; y++) {
@@ -1800,7 +1800,7 @@ static void vg_surface_debug(VGMTLTexture *t) {
         gVk.vkDestroyFence(gVk.device, fence, NULL);
         if (_cb && waited == VK_SUCCESS) {
             vg_gpu_time_collect(_timePair, _submitted, observed, _present);
-        } else if (_streamWriteBacks.count) {
+        } else if (_writeBacks.count || _twinFrames) {
             [self fail:[NSString stringWithFormat:@"vkWaitForFences %d", waited]];
             status = MTLCommandBufferStatusError;
         }
@@ -1812,13 +1812,13 @@ static void vg_surface_debug(VGMTLTexture *t) {
         }
         _snapNumber = 0;
     }
-    if (_twinFrames) {   // the twins are written: the kext may flip to these frames
+    if (_twinFrames && status == MTLCommandBufferStatusCompleted) {   // the kext may flip to these frames
         const uint32_t *pair = _twinFrames.bytes;
         for (NSUInteger i = 0; i < _twinFrames.length / (2 * sizeof(uint32_t)); i++) {
             vg_twin_mark(pair[2 * i], pair[2 * i + 1], YES, NULL);
         }
-        _twinFrames = nil;
     }
+    _twinFrames = nil;
     if (_present) {
         vg_frame_signature();
     }
@@ -1860,12 +1860,9 @@ static void vg_surface_debug(VGMTLTexture *t) {
         }
     }
     if (status == MTLCommandBufferStatusCompleted) {
-        for (VGMTLTexture *t in _surfacesWritten) {
-            VGStreamWriteBack *stream = [_streamWriteBacks objectForKey:t];
-            const uint8_t *from = stream ? stream->staging.map : t->_staging.map;
-            if (!from) {
-                continue;   // its staging couldn't be had at commit
-            }
+        for (VGMTLTexture *t in _writeBacks) {
+            VGWriteBack *write = [_writeBacks objectForKey:t];
+            const uint8_t *from = write->staging.map;
             uint64_t t0 = vg_now();
             int32_t dr[4];
             vg_dirty_rect(self, t, dr);
@@ -1883,8 +1880,10 @@ static void vg_surface_debug(VGMTLTexture *t) {
             // AvoidSync: this write-back is the pending GPU write that a waiting reader's lock waits for
             // (VGMTLLockWait.m)
             kern_return_t locked = IOSurfaceLock(t->_surface, kIOSurfaceLockAvoidSync, NULL);
-            if (stream && locked != KERN_SUCCESS) {
+            if (locked != KERN_SUCCESS) {
                 os_unfair_lock_unlock(&gVgSurfaceSync);
+                [self fail:[NSString stringWithFormat:@"IOSurfaceLock %d", locked]];
+                status = MTLCommandBufferStatusError;
                 continue;
             }
             const BOOL othersWrote = !t->_neverSynced && seedBefore != t->_syncedSeed;
@@ -1904,8 +1903,13 @@ static void vg_surface_debug(VGMTLTexture *t) {
             }
             uint32_t seed = 0;
             kern_return_t unlocked = IOSurfaceUnlock(t->_surface, kIOSurfaceLockAvoidSync, &seed);
-            if (stream) {
-                stream->copied = unlocked == KERN_SUCCESS;
+            if (unlocked != KERN_SUCCESS) {
+                vg_writeback_end(t->_surface, write->publication, YES);
+                write->publication = nil;
+                os_unfair_lock_unlock(&gVgSurfaceSync);
+                [self fail:[NSString stringWithFormat:@"IOSurfaceUnlock %d", unlocked]];
+                status = MTLCommandBufferStatusError;
+                continue;
             }
             vg_perf(VG_PERF_WB_COPY, bytes, vg_now() - t0);
             if (vg_synclog()) {
@@ -1919,19 +1923,25 @@ static void vg_surface_debug(VGMTLTexture *t) {
             }
             os_unfair_lock_unlock(&gVgSurfaceSync);
             vg_surface_wrote_back(t, seed);   // and none for a process sharing this image (5d)
-            if (unlocked == KERN_SUCCESS) {
-                vg_streamsum_stamp(t, seed);   // the flag file streamsum: for the reader's check (VGMTLLockWait.m)
-            }
-            vg_surface_debug(t);
+            write->copied = YES;
+            vg_writeback_end(t->_surface, write->publication, NO);
+            write->publication = nil;
+            vg_streamsum_stamp(t, seed);
+            vg_surface_debug(t, from);
         }
     }
     [_surfacesWritten removeAllObjects];
     _surfaceDirty = nil;
-    for (VGMTLTexture *t in _streamWriteBacks) {
-        VGStreamWriteBack *stream = [_streamWriteBacks objectForKey:t];
-        vg_lockwait_end(t, stream->copied);
+    for (VGMTLTexture *t in _writeBacks) {
+        VGWriteBack *write = [_writeBacks objectForKey:t];
+        if (write->publication) {   // cancelled before touching the surface
+            vg_writeback_end(t->_surface, write->publication, NO);
+        }
+        if (write->stream) {
+            vg_lockwait_end(t, write->copied);
+        }
     }
-    _streamWriteBacks = nil;
+    _writeBacks = nil;
     if (_wroteBack) {   // commitAndWaitUntilSubmitted's caller may go on: the surfaces hold this frame (round 23)
         dispatch_semaphore_signal(_wroteBack);
     }
@@ -2033,7 +2043,6 @@ static void vg_surface_debug(VGMTLTexture *t) {
             const char *e = getenv("VGMTL_TWIN_WRITEBACK");
             writeBackTwins = e && e[0] == '1';
         }
-        NSMutableSet *noWriteBack = nil;
         NSMutableArray<VGMTLTexture *> *gpuWrote = [NSMutableArray arrayWithCapacity:_surfacesWritten.count];
         for (VGMTLTexture *t in _surfacesWritten) {
             [self barrier];
@@ -2044,10 +2053,6 @@ static void vg_surface_debug(VGMTLTexture *t) {
                     vglog("synclog gpu only, no write-back: surface %u %lux%lu", IOSurfaceGetID(t->_surface),
                           (unsigned long)t->_width, (unsigned long)t->_height);
                 }
-                if (!noWriteBack) {
-                    noWriteBack = [NSMutableSet set];
-                }
-                [noWriteBack addObject:t];
                 continue;
             }
             // A display frame: into the surface's twin, which the kext scans out (5c). Such a surface is only read on
@@ -2101,10 +2106,6 @@ static void vg_surface_debug(VGMTLTexture *t) {
                               shown ? "shown" : "scanout", IOSurfaceGetID(t->_surface), (unsigned long)t->_width, (unsigned long)t->_height,
                               IOSurfaceGetSeed(t->_surface), t->_syncedSeed);
                     }
-                    if (!noWriteBack) {
-                        noWriteBack = [NSMutableSet set];
-                    }
-                    [noWriteBack addObject:t];
                     continue;
                 }
             }
@@ -2144,52 +2145,48 @@ static void vg_surface_debug(VGMTLTexture *t) {
                     vglog("synclog nothing drawn, no write-back: surface %u %lux%lu", IOSurfaceGetID(t->_surface),
                           (unsigned long)t->_width, (unsigned long)t->_height);
                 }
-                if (!noWriteBack) {
-                    noWriteBack = [NSMutableSet set];
-                }
-                [noWriteBack addObject:t];
                 continue;
             }
-            VGStreamWriteBack *stream = nil;
-            if (writerWaits && vg_lockwait_begin(t)) {
-                stream = [VGStreamWriteBack new];
-                if (vg_staging_get(t->_surfaceBpr * t->_height, &stream->staging)) {
-                    vg_lockwait_end(t, YES);
-                    stream = nil;
-                } else {
-                    if (!_streamWriteBacks) {
-                        _streamWriteBacks = [NSMapTable strongToStrongObjectsMapTable];
-                    }
-                    [_streamWriteBacks setObject:stream forKey:t];
-                }
+            VGWriteBack *write = [VGWriteBack new];
+            if (vg_staging_get(t->_surfaceBpr * t->_height, &write->staging)) {
+                [self fail:@"could not stage IOSurface write"];
+                break;
             }
-            if (writerWaits && !stream) {
+            write->publication = vg_writeback_begin(t->_surface);
+            if (!write->publication) {
+                [self fail:@"could not publish IOSurface write"];
+                break;
+            }
+            write->stream = writerWaits && vg_lockwait_begin(t);
+            if (writerWaits && !write->stream) {
                 _allTwinned = NO;
             }
-            vg_buffer *staging = stream ? &stream->staging : &t->_staging;
-            if (!staging->buffer && vg_staging_get(t->_surfaceBpr * t->_height, staging)) {
-                continue;   // no memory for its write-back (logged by the pool)
+            if (!_writeBacks) {
+                _writeBacks = [NSMapTable strongToStrongObjectsMapTable];
             }
+            [_writeBacks setObject:write forKey:t];
             NSUInteger px = vg_bytes_per_pixel(t->_pixelFormat);   // the image's texels (a regrouping's are bigger)
             VkBufferImageCopy c = {(VkDeviceSize)dr[1] * t->_surfaceBpr + (VkDeviceSize)dr[0] * px,
                                    (uint32_t)(t->_surfaceBpr / px), (uint32_t)t->_height,
                                    {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {dr[0], dr[1], 0},
                                    {(uint32_t)(dr[2] - dr[0]), (uint32_t)(dr[3] - dr[1]), 1}};
-            gVk.vkCmdCopyImageToBuffer(_cb, t->_image, VK_IMAGE_LAYOUT_GENERAL, staging->buffer, 1, &c);
+            gVk.vkCmdCopyImageToBuffer(_cb, t->_image, VK_IMAGE_LAYOUT_GENERAL, write->staging.buffer, 1, &c);
         }
-        if (noWriteBack) {
-            [_surfacesWritten minusSet:noWriteBack];   // no CPU copy at completion either
-        }
-        if (_surfacesWritten.count) {
+        if (_writeBacks.count) {
             [self barrier];
         }
         vg_gpu_time_end(_cb, _timePair);
-        gVk.vkEndCommandBuffer(_cb);
+        VkResult r = gVk.vkEndCommandBuffer(_cb);
+        if (r != VK_SUCCESS) {
+            [self fail:[NSString stringWithFormat:@"vkEndCommandBuffer %d", r]];
+        }
         // Deferred work (new images, uploads, buffer-texture refreshes) in its own command buffer, ahead of ours, taken
         // and submitted in one step (vg_submit).
         VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        VkResult r = gVk.vkCreateFence(gVk.device, &fci, NULL, &fence);
-        if (r == VK_SUCCESS) {
+        if (!_error) {
+            r = gVk.vkCreateFence(gVk.device, &fci, NULL, &fence);
+        }
+        if (!_error && r == VK_SUCCESS) {
             uint64_t submitStart = profile ? vg_now() : 0;
             NSMutableData *owned = nil;
             r = vg_submit(_cmdPool, &_cb, 1, fence, &_pendingCb, &owned);
@@ -2204,13 +2201,13 @@ static void vg_surface_debug(VGMTLTexture *t) {
                 gVk.vkDestroyFence(gVk.device, fence, NULL);
                 fence = VK_NULL_HANDLE;
             }
-        } else {
+        } else if (!_error) {
             [self fail:[NSString stringWithFormat:@"vkCreateFence %d", r]];
             fence = VK_NULL_HANDLE;
         }
         // Submitted: these images now hold their surfaces' newest pixels, and the plane's other images are copied
         // from them on the GPU before their next use (round 23).
-        for (VGMTLTexture *t in r == VK_SUCCESS ? gpuWrote : @[]) {
+        for (VGMTLTexture *t in !_error ? gpuWrote : @[]) {
             vg_surface_gpu_wrote(t);
         }
     }
