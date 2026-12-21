@@ -1,0 +1,248 @@
+From: Martin Wimpress <code@wimpress.io>
+Date: Mon, 21 Dec 2026 23:31:09 +0000
+Subject: [PATCH] venus: profile long intervals behind older commands
+
+Associate observed stationary older heads with submission-start
+opcodes using bounded atomic history. Count long replies by the
+opcode of the longest observed older-head interval, keeping unknown
+entries distinct. Do not inspect ring bytes outside the writer mutex.
+
+Refs: WW-1045
+---
+diff --git a/src/virtio/vulkan/vn_ring.c b/src/virtio/vulkan/vn_ring.c
+--- a/src/virtio/vulkan/vn_ring.c
++++ b/src/virtio/vulkan/vn_ring.c
+@@ -54,6 +54,17 @@
+    void *extra;
+ };
+
++#if DETECT_OS_APPLE
++static_assert(ATOMIC_LONG_LOCK_FREE == 2 && ATOMIC_LLONG_LOCK_FREE == 2,
++              "login history requires lock-free 64-bit atomics");
++#endif
++
++/* The packed history entry holds a 44-bit byte position and two 10-bit
++ * opcode fields (zero means unknown, otherwise opcode + 1). */
++#define VN_LOGIN_OPCODE_BITS 10
++#define VN_LOGIN_OPCODE_MASK ((1u << VN_LOGIN_OPCODE_BITS) - 1)
++#define VN_LOGIN_HISTORY_SHIFT (2 * VN_LOGIN_OPCODE_BITS)
++
+ struct vn_ring {
+    uint64_t id;
+    struct vn_instance *instance;
+@@ -64,6 +75,11 @@
+
+    struct vn_ring_shared shared;
+    uint32_t cur;
++
++   /* Optional primary-ring submission-start history, published atomically.
++    * login_bytes is the extended ring cursor, protected by mutex. */
++   _Atomic uint64_t *login_history;
++   uint64_t login_bytes;
+
+    /* This mutex ensures below:
+     * - atomic of ring submission
+@@ -216,8 +232,38 @@
+    uint32_t target, prior_tail, setup_tail, own_bytes, command_bytes;
+    uint32_t initial_pending, head, changes;
+    bool observed, invalid;
++   uint64_t history_target, max_older_ns;
++   int64_t older_since_ns;
++   uint32_t older_key, dominant_key, dominant_head;
+    struct vn_login_submit_profile setup, submit;
+ };
++
++/* Only command starts known to the writer have history entries. A direct
++ * stream may contain many commands; an internal head has no entry. Match
++ * the extended position so a reused slot or 32-bit sequence wrap cannot
++ * identify an unrelated command. */
++static uint32_t
++vn_login_prior_key(const struct vn_ring *ring,
++                   const struct vn_login_reply_profile *p,
++                   uint32_t head, uint32_t pending)
++{
++   if (ring->login_history && pending <= p->history_target) {
++      const uint64_t pos = p->history_target - pending;
++      const uint64_t entry = atomic_load_explicit(
++         &ring->login_history[(head & ring->buffer_mask) / sizeof(uint32_t)],
++         memory_order_acquire);
++      if (entry && (uint32_t)pos == head &&
++          entry >> VN_LOGIN_HISTORY_SHIFT == pos)
++         return entry & ((1ull << VN_LOGIN_HISTORY_SHIFT) - 1);
++   }
++   /* 0021 also captured the actual first old opcode under the writer mutex. */
++   if (!p->observed && p->setup.prior_valid &&
++       p->setup.prior_head == head &&
++       p->setup.pending == p->prior_tail - head &&
++       (uint32_t)p->setup.prior_opcode < VN_LOGIN_OPCODE_MASK)
++      return (p->setup.prior_opcode + 1) << VN_LOGIN_OPCODE_BITS;
++   return 0;
++}
+
+ static void
+ vn_login_reply_observe(const struct vn_ring *ring,
+@@ -228,7 +274,24 @@
+    const int64_t now = os_time_get_nano();
+    if (pending > ring->buffer_size) {
+       p->invalid = true;
++      p->older_since_ns = 0;
+       return;
++   }
++
++   /* A lower bound from two observations of the same older head, not the
++    * gap between observations of different heads. Preserve unknown maxima
++    * rather than selecting a shorter interval with a known opcode. */
++   if (pending > p->own_bytes) {
++      if (!p->older_since_ns || head != p->head) {
++         p->older_since_ns = now;
++         p->older_key = vn_login_prior_key(ring, p, head, pending);
++      } else if ((uint64_t)(now - p->older_since_ns) > p->max_older_ns) {
++         p->max_older_ns = now - p->older_since_ns;
++         p->dominant_key = p->older_key;
++         p->dominant_head = head;
++      }
++   } else {
++      p->older_since_ns = 0;
+    }
+
+    if (!p->observed) {
+@@ -417,6 +480,21 @@
+           util_is_power_of_two_or_zero(layout->buffer_size));
+    ring->buffer_size = layout->buffer_size;
+    ring->buffer_mask = ring->buffer_size - 1;
++
++#if DETECT_OS_APPLE
++   if (vn_env.profile && !is_tls_ring && ring->buffer_size >= sizeof(uint32_t)) {
++      const char *name = getprogname();
++      if (name && (!strcmp(name, "Dock") ||
++                   (!strcmp(name, "iconservicesagent") && getuid() == 501))) {
++         const size_t count = ring->buffer_size / sizeof(uint32_t);
++         ring->login_history = calloc(count, sizeof(*ring->login_history));
++         if (ring->login_history) {
++            for (size_t i = 0; i < count; i++)
++               atomic_init(&ring->login_history[i], 0);
++         }
++      }
++   }
++#endif
+
+    ring->shared.head = shared + layout->head_offset;
+    ring->shared.tail = shared + layout->tail_offset;
+@@ -509,6 +587,7 @@
+                             &ring->free_submits, head)
+       free(submit);
+
++   free(ring->login_history);
+    vn_cs_encoder_fini(&ring->upload);
+    vn_renderer_shmem_unref(ring->instance->renderer, ring->shmem);
+
+@@ -544,12 +623,26 @@
+    return submit;
+ }
+
++/* The encoder is still owned by the submitting thread. The original
++ * pointer-backed encoder can identify the first inner command of an
++ * indirect submit without reading any renderer buffer. */
++static uint32_t
++vn_login_encoder_key(const struct vn_cs_encoder *cs)
++{
++   int32_t type;
++   if (!cs->buffer_count || cs->buffers[0].committed_size < sizeof(type))
++      return 0;
++   memcpy(&type, cs->buffers[0].base, sizeof(type));
++   return (uint32_t)type < VN_LOGIN_OPCODE_MASK ? type + 1 : 0;
++}
++
+ static bool
+ vn_ring_submit_internal(struct vn_ring *ring,
+                         struct vn_ring_submit *submit,
+                         const struct vn_cs_encoder *cs,
+                         uint32_t *seqno,
+-                        struct vn_login_submit_profile *profile)
++                        struct vn_login_submit_profile *profile,
++                        uint32_t inner_key)
+ {
+    /* write cs to the ring */
+    assert(!vn_cs_encoder_is_empty(cs));
+@@ -583,6 +676,19 @@
+       vn_ring_write_buffer(ring, buf->base, buf->committed_size);
+    }
+
++   if (ring->login_history) {
++      const uint64_t pos = ring->login_bytes;
++      ring->login_bytes += ring->cur - (uint32_t)pos;
++      const uint32_t outer_key = vn_login_encoder_key(cs);
++      if (outer_key && pos <= (UINT64_MAX >> VN_LOGIN_HISTORY_SHIFT)) {
++         const uint64_t entry = (pos << VN_LOGIN_HISTORY_SHIFT) |
++            (outer_key << VN_LOGIN_OPCODE_BITS) | inner_key;
++         atomic_store_explicit(
++            &ring->login_history[(pos & ring->buffer_mask) / sizeof(uint32_t)],
++            entry, memory_order_release);
++      }
++   }
++
+    vn_ring_store_tail(ring);
+    const VkRingStatusFlagsMESA status = vn_ring_load_status(ring);
+    if (profile) {
+@@ -758,6 +864,10 @@
+                       struct vn_login_submit_profile *profile)
+ {
+    const bool direct = vn_ring_submission_can_direct(ring, cs);
++   const uint32_t inner_key =
++      ring->login_history && !direct &&
++      cs->storage_type == VN_CS_ENCODER_STORAGE_POINTER
++         ? vn_login_encoder_key(cs) : 0;
+    if (!direct && cs->storage_type == VN_CS_ENCODER_STORAGE_POINTER) {
+       cs = vn_ring_cs_upload_locked(ring, cs);
+       if (!cs)
+@@ -773,7 +883,8 @@
+
+    uint32_t seqno;
+    const bool notify =
+-      vn_ring_submit_internal(ring, submit.submit, submit.cs, &seqno, profile);
++      vn_ring_submit_internal(ring, submit.submit, submit.cs, &seqno, profile,
++                              inner_key);
+    if (profile)
+       profile->notify = notify;
+    if (notify) {
+@@ -862,6 +973,7 @@
+       uint64_t count, slow, long_slow, summaries;
+       uint64_t prep_ns, lock_ns, submit_ns, reply_ns;
+       uint64_t older, setup, invalid;
++      uint64_t dominant_records, dominant_count[VN_LOGIN_OPCODE_MASK + 1];
+    } stats[2];
+    struct vn_login_reply_totals *totals =
+       &stats[!strcmp(p->command, "GetFenceStatus")];
+@@ -920,6 +1032,23 @@
+                      p->setup.prior_opcode, (unsigned)prior_valid,
+                      (unsigned)same_head);
+    }
++   if (reply >= 100000000) {
++      const uint32_t key = !p->invalid && p->setup.seen && p->submit.seen
++                              ? p->dominant_key : 0;
++      const uint32_t outer = key >> VN_LOGIN_OPCODE_BITS;
++      const uint64_t occurrences =
++         p_atomic_inc_return(&totals->dominant_count[outer]);
++      /* Bound extra logging; powers of two continue to expose cumulative
++       * counts after the original detailed-record budget is exhausted. */
++      if ((emit || !(occurrences & (occurrences - 1))) &&
++          p_atomic_inc_return(&totals->dominant_records) <= 64) {
++         vn_profile_log("venus login %s #%" PRIu64 " older head %u unchanged %.3f ms "
++                        "outer %d first inner %d long count %" PRIu64,
++                        p->command, n, p->dominant_head, p->max_older_ns / 1e6,
++                        (int)outer - 1, (int)(key & VN_LOGIN_OPCODE_MASK) - 1,
++                        occurrences);
++      }
++   }
+    if ((n == 1 || (n <= 32 && !(n % 8)) || !(n % 4096)) &&
+        p_atomic_inc_return(&totals->summaries) <= 64) {
+       vn_profile_log("venus login %s totals #%" PRIu64 ": "
+@@ -987,6 +1116,8 @@
+                                           submit->reply_shmem,
+                                           &submit->ring_seqno,
+                                           profile ? &profile->submit : NULL);
++   if (profile)
++      profile->history_target = ring->login_bytes;
+    mtx_unlock(&ring->mutex);
+    if (profile) {
+       profile->sent_ns = os_time_get_nano();

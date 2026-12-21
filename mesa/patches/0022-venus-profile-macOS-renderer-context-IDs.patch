@@ -1,0 +1,27 @@
+From: Martin Wimpress <code@wimpress.io>
+Date: Mon, 21 Dec 2026 23:22:22 +0000
+Subject: [PATCH] venus: profile macOS renderer context IDs
+
+Log the guest PID and the context ID returned by the kernel once on
+successful context creation. The host names its renderer threads by
+context ID, not by the Venus ring ID in the reply diagnostics.
+
+Refs: WW-1045
+---
+diff --git a/src/virtio/vulkan/vn_renderer_macos.c b/src/virtio/vulkan/vn_renderer_macos.c
+--- a/src/virtio/vulkan/vn_renderer_macos.c
++++ b/src/virtio/vulkan/vn_renderer_macos.c
+@@ -155,7 +155,12 @@ virtgpu_ioctl_context_init(struct virtgpu *gpu,
+ {
+    const uint64_t in[1] = { capset_id };
+    uint64_t ctx_id = 0;
+-   return vgpu_call(gpu, kVGUCContextInit, in, 1, &ctx_id, 1) ? 0 : -1;
++   if (!vgpu_call(gpu, kVGUCContextInit, in, 1, &ctx_id, 1))
++      return -1;
++   if (vn_env.profile)
++      vn_profile_log("venus context %" PRIu64 " pid %d", ctx_id,
++                     (int)getpid());
++   return 0;
+ }
+
+ /* returns the resource id (used as the "gem handle"), or 0 */
