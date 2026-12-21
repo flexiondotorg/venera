@@ -27,6 +27,7 @@
 
 @interface MTLIOAccelDevice : NSObject
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port;
+- (id<MTLSharedEvent>)newSharedEvent;
 @end
 
 // MTLAddDevice asserts the conformance. Most of the protocol is answered by MTLIOAccelDevice / _MTLDevice; what isn't
@@ -249,6 +250,65 @@ static id vg_refuse_before_init(id obj) {
 // ---- the device ----------------------------------------------------------------------------------------------------
 
 id vg_compute_reflection(id<MTLFunction> fn);   // VGMTLReflection.m
+
+// Monterey WebContent cannot signal an IOSurface event from the CPU. ANGLE uses the event within
+// one process to wait for a canvas frame. Keep the same completion point, after surface write-back.
+@interface VGMTLLocalEvent : NSObject <MTLSharedEvent> {
+    uint64_t _value;
+    NSMutableArray *_pending;
+}
+@property(readonly) id<MTLDevice> device;
+@property(atomic, copy) NSString *label;
+@end
+
+@implementation VGMTLLocalEvent
+- (instancetype)initWithDevice:(id<MTLDevice>)device {
+    if ((self = [super init])) {
+        _device = device;
+        _pending = [NSMutableArray array];
+    }
+    return self;
+}
+- (uint64_t)signaledValue {
+    @synchronized (self) {
+        return _value;
+    }
+}
+- (void)setSignaledValue:(uint64_t)value {
+    @synchronized (self) {
+        if (value <= _value) return;
+        _value = value;
+        for (NSUInteger i = 0; i < _pending.count;) {
+            NSArray *entry = _pending[i];
+            if ([entry[0] unsignedLongLongValue] > value) {
+                i++;
+                continue;
+            }
+            [_pending removeObjectAtIndex:i];
+            MTLSharedEventListener *listener = entry[1];
+            MTLSharedEventNotificationBlock block = entry[2];
+            dispatch_async(listener.dispatchQueue, ^{ block(self, value); });
+        }
+    }
+}
+- (void)notifyListener:(MTLSharedEventListener *)listener atValue:(uint64_t)target
+                 block:(MTLSharedEventNotificationBlock)block {
+    @synchronized (self) {
+        uint64_t value = _value;
+        if (value < target) {
+            [_pending addObject:@[ @(target), listener, [block copy] ]];
+        } else {
+            // ANGLE registers with its condition mutex held. Never invoke the callback inline.
+            dispatch_async(listener.dispatchQueue, ^{ block(self, value); });
+        }
+    }
+}
+- (MTLSharedEventHandle *)newSharedEventHandle {
+    vglog("event: cannot export a process-local completion");
+    return nil;
+}
+@end
+
 @implementation VGMTLDevice
 // Properties the base class implements (NV's list, NVMTLDevice.m): no ivars or accessors of ours.
 @dynamic depth24Stencil8PixelFormatSupported, headless, location, locationNumber, lowPower,
@@ -331,6 +391,24 @@ id vg_compute_reflection(id<MTLFunction> fn);   // VGMTLReflection.m
     return vg_new_buffer_nocopy(self, pointer, length, options, deallocator);
 }
 - (id<MTLCommandQueue>)newCommandQueue { return vg_new_queue(self); }
+- (id<MTLSharedEvent>)newSharedEvent {
+    const char *name = getprogname();
+    if (name && !strcmp(name, "com.apple.WebKit.WebContent") &&
+        NSProcessInfo.processInfo.operatingSystemVersion.majorVersion == 12) {
+        static dispatch_once_t once;
+        static BOOL local;
+        dispatch_once(&once, ^{
+            id<MTLSharedEvent> probe = [super newSharedEvent];
+            probe.signaledValue = 1;
+            uint64_t value = probe.signaledValue;
+            local = probe && value == 0;
+            vglog("event: native %s CPU signal 1 read %llu, using %s events",
+                  probe ? object_getClassName(probe) : "nil", value, local ? "local" : "native");
+        });
+        if (local) return [[VGMTLLocalEvent alloc] initWithDevice:self];
+    }
+    return [super newSharedEvent];
+}
 - (BOOL)supportsSampleCount:(NSUInteger)count {   // 5d: what the host renders color and depth with
     return count == 1 || (gVk.props.limits.framebufferColorSampleCounts & gVk.props.limits.framebufferDepthSampleCounts & count);
 }
