@@ -1,0 +1,76 @@
+Venera's change to NullMoth's metal2vulkan translator (LGPL-3.0-or-later, packaging/UPSTREAM's TRANSLATOR_COMMIT):
+reuse the indexed control-flow graph when finding switch merges and normalising bypasses. This avoids cloning
+and hashing the name of every reachable block for each case. The candidate order and all-paths check stay the same.
+
+--- a/translator/translator/src/native/cfg/blocks.rs
++++ b/translator/translator/src/native/cfg/blocks.rs
+@@ -933,13 +933,9 @@
+ pub(in crate::native) fn infer_switch_merges(blocks: &[BodyBlock]) -> HashMap<String, String> {
+     let by_name: HashMap<String, &BodyBlock> = blocks.iter().map(|b| (b.name.clone(), b)).collect();
+-    let order: HashMap<String, usize> = blocks
+-        .iter()
+-        .enumerate()
+-        .map(|(i, b)| (b.name.clone(), i))
+-        .collect();
+     let successors: HashMap<String, Vec<String>> = blocks
+         .iter()
+         .map(|b| (b.name.clone(), block_successors(b)))
+         .collect();
++    let mut reachability = None;
+     let mut merges = HashMap::default();
+     for block in blocks {
+@@ -954,9 +950,10 @@
+             continue;
+         }
++        let graph = reachability.get_or_insert_with(|| IndexedReachability::new(blocks, &successors));
+         let reachable = live_targets
+             .iter()
+-            .map(|target| (*target, reachable_from(target, &successors)))
++            .map(|target| (*target, graph.reachable(target, None)))
+             .collect::<Vec<_>>();
+-        let Some(start) = order.get(&block.name).map(|i| i + 1) else {
++        let Some(start) = graph.index.get(&block.name).map(|i| i + 1) else {
+             continue;
+         };
+@@ -964,5 +961,5 @@
+             if reachable
+                 .iter()
+-                .all(|(_, seen)| seen.contains(&candidate.name))
++                .all(|(_, seen)| graph.contains(seen, &candidate.name))
+                 && reachable
+                     .iter()
+@@ -1854,13 +1851,9 @@
+         .map(|block| block.name.clone())
+         .collect::<HashSet<_>>();
+-    let order: HashMap<String, usize> = blocks
+-        .iter()
+-        .enumerate()
+-        .map(|(i, b)| (b.name.clone(), i))
+-        .collect();
+     let successors: HashMap<String, Vec<String>> = blocks
+         .iter()
+         .map(|b| (b.name.clone(), block_successors(b)))
+         .collect();
++    let mut reachability = None;
+
+     for block in blocks.clone() {
+@@ -1876,9 +1869,10 @@
+             continue;
+         }
++        let graph = reachability.get_or_insert_with(|| IndexedReachability::new(blocks, &successors));
+         let reachable = live_targets
+             .iter()
+-            .map(|target| (target, reachable_from(target, &successors)))
++            .map(|target| (target, graph.reachable(target, None)))
+             .collect::<Vec<_>>();
+-        let Some(start) = order.get(&block.name).map(|i| i + 1) else {
++        let Some(start) = graph.index.get(&block.name).map(|i| i + 1) else {
+             continue;
+         };
+@@ -1888,5 +1882,5 @@
+             if !reachable
+                 .iter()
+-                .all(|(_, seen)| seen.contains(&candidate.name))
++                .all(|(_, seen)| graph.contains(seen, &candidate.name))
+             {
+                 continue;
