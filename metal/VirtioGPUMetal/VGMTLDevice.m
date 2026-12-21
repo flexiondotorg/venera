@@ -684,7 +684,8 @@ id vg_compute_reflection(id<MTLFunction> fn);
 // A stage with linked visible functions is linked with them first (5d, VGMTLLibrary.m).
 id<MTLFunction> vg_function_with_linked(id<MTLFunction> f, MTLLinkedFunctions *lf, NSError **error);
 static MTLRenderPipelineDescriptor *vg_link_descriptor(MTLRenderPipelineDescriptor *d, NSError **error) {
-    MTLLinkedFunctions *vl = d.vertexLinkedFunctions, *fl = d.fragmentLinkedFunctions;
+    MTLLinkedFunctions *vl = [d respondsToSelector:@selector(vertexLinkedFunctions)] ? d.vertexLinkedFunctions : nil;
+    MTLLinkedFunctions *fl = [d respondsToSelector:@selector(fragmentLinkedFunctions)] ? d.fragmentLinkedFunctions : nil;
     BOOL any = vl.functions.count || vl.privateFunctions.count || vl.groups.count || fl.functions.count ||
                fl.privateFunctions.count || fl.groups.count;
     if (!any) {
