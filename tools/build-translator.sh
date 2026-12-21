@@ -1,6 +1,6 @@
 #!/bin/zsh
 # Build NV's metal2vulkan wrapper (libnvmtl_translate.dylib, AIR-derived LLVM IR -> SPIR-V + reflection) for x86_64
-# macOS 26 into build/translator/. Source: nullmoth/nvidia-macos-driver translator/ (LGPL-3.0-or-later), checked out
+# macOS 26 by default into build/translator/. Source: nullmoth/nvidia-macos-driver translator/ (LGPL-3.0-or-later), checked out
 # at $NVSRC (default ~/src/vendor-src/nvidia-macos-driver, commit 87e524a).
 # Homebrew's Rust has no x86_64 std, but ships its source: -Z build-std builds it (RUSTC_BOOTSTRAP enables -Z on a
 # stable compiler). Crates go to an isolated CARGO_HOME.
@@ -16,7 +16,7 @@ if git -C $NVSRC rev-parse HEAD >/dev/null 2>&1; then
 fi
 [[ $(rustc --version) == "rustc $TRANSLATOR_RUSTC "* ]] || echo "build-translator: built with rustc $TRANSLATOR_RUSTC, this is $(rustc --version) (it may still build)" >&2
 export CARGO_HOME=${CARGO_HOME:-$HOME/src/vendor-src/cargo-home} CARGO_TARGET_DIR=$PWD/build/translator-target
-export RUSTC_BOOTSTRAP=1 MACOSX_DEPLOYMENT_TARGET=26.0
+export RUSTC_BOOTSTRAP=1 MACOSX_DEPLOYMENT_TARGET=${MACOS_MIN:-26.0}
 # the copy, patched: it is made again each time, so a patch that changed (or was removed) is what is built
 SRC=$PWD/build/translator-src
 mkdir -p $SRC

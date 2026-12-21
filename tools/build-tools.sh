@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "${0:A:h}/.."
 mkdir -p build
-CC=(xcrun clang -arch x86_64 -mmacosx-version-min=26.0 -O2 -Wall)
+CC=(xcrun clang -arch x86_64 -mmacosx-version-min=${MACOS_MIN:-26.0} -O2 -Wall)
 $CC -framework IOKit -framework CoreFoundation tools/vgputest.c -o build/vgputest
 $CC -I"${MESA_DIR:-$HOME/src/mesa}/include" tools/vkprobe.c -o build/vkprobe
 $CC -I"${MESA_DIR:-$HOME/src/mesa}/include" tools/vkexec.c -o build/vkexec
@@ -42,7 +42,7 @@ $CC -fobjc-arc -Wno-deprecated-declarations -framework Foundation -framework Met
 $CC -fobjc-arc -framework Foundation -framework Metal -framework QuartzCore -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers tools/carender.m -o build/carender
 $CC -fobjc-arc -framework Cocoa -framework Metal -framework QuartzCore -framework IOSurface -framework ImageIO -framework UniformTypeIdentifiers tools/mtlwindow.m -o build/mtlwindow
 for s in compute render; do
-  xcrun metal -target air64-apple-macos26.0 -c tools/shaders/$s.metal -o build/$s.air && xcrun metallib build/$s.air -o build/$s.metallib
+  xcrun metal -target air64-apple-macos${MACOS_MIN:-26.0} -c tools/shaders/$s.metal -o build/$s.air && xcrun metallib build/$s.air -o build/$s.metallib
 done
 file build/vgputest build/vkprobe build/vkexec build/acceltest build/llvmprobe build/mtlprobe build/mtlcompute
 $CC -fobjc-arc -framework Foundation -framework VideoToolbox -framework CoreMedia -framework CoreVideo tools/vtenc.m -framework IOSurface -framework AVFoundation -o build/vtenc

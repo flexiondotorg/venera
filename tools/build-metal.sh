@@ -1,11 +1,11 @@
 #!/bin/zsh
-# Build build/VirtioGPUMetal.bundle (x86_64, macOS 26): the Metal plugin, Mesa's Venus ICD and the translator in
+# Build build/VirtioGPUMetal.bundle (x86_64, macOS 26 by default): the Metal plugin, Mesa's Venus ICD and the translator in
 # its Resources. Run tools/build-translator.sh once first.
 set -euo pipefail
 cd "${0:A:h}/.."
 B=build/VirtioGPUMetal.bundle
 rm -rf $B && mkdir -p $B/Contents/MacOS $B/Contents/Resources
-xcrun clang -arch x86_64 -mmacosx-version-min=26.0 -O1 -Wall -Wno-protocol -Wno-incomplete-implementation -Wno-objc-protocol-property-synthesis -bundle -fobjc-arc -I"${MESA_DIR:-$HOME/src/mesa}/include" -Ivendor/nullmoth/plugin \
+xcrun clang -arch x86_64 -mmacosx-version-min=${MACOS_MIN:-26.0} -O1 -Wall -Wno-protocol -Wno-incomplete-implementation -Wno-objc-protocol-property-synthesis -bundle -fobjc-arc -I"${MESA_DIR:-$HOME/src/mesa}/include" -Ivendor/nullmoth/plugin \
   metal/VirtioGPUMetal/*.m metal/VirtioGPUMetal/*.c -lz -framework Foundation -framework Metal -framework IOKit -framework IOSurface \
   -o $B/Contents/MacOS/VirtioGPUMetal
 cp metal/VirtioGPUMetal/Info.plist $B/Contents/Info.plist

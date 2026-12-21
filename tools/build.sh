@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Build the kexts into build/<Name>.kext (x86_64, macOS 26 target):
+# Build the kexts into build/<Name>.kext (x86_64, macOS 26 by default):
 #   VirtioGPU.kext            - the core, injected by OpenCore (Boot kernel collection)
 #   VirtioGPUFramebuffer.kext - the IOFramebuffer, loaded from /Library/Extensions (Auxiliary KC)
 #   VirtioGPUAccel.kext       - the IOAccelerator (stage 4), Auxiliary KC; NV's reconstructed IOAccel headers
@@ -10,7 +10,7 @@
 set -euo pipefail
 cd "${0:A:h}/.."
 SDK=$(xcrun --sdk macosx --show-sdk-path)
-COMMON=(-arch x86_64 -mmacosx-version-min=26.0 -O2 -Wall -Wno-unused-parameter -Wno-deprecated-declarations
+COMMON=(-arch x86_64 -mmacosx-version-min=${MACOS_MIN:-26.0} -O2 -Wall -Wno-unused-parameter -Wno-deprecated-declarations
   -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT
   -fno-builtin -fno-common -mkernel -nostdinc -nostdlib
   -isysroot "$SDK" -I"$SDK/System/Library/Frameworks/Kernel.framework/Headers")
@@ -34,7 +34,7 @@ for NAME in VirtioGPU VirtioGPUFramebuffer VirtioGPUAccel VeneraVideo VeneraCons
   for f in $SRC/*.c; do
     xcrun clang -x c "${CFLAGS[@]}" -c "$f" -o "$OBJ/${f:t:r}.o"
   done
-  xcrun clang++ -arch x86_64 -mmacosx-version-min=26.0 -isysroot "$SDK" -nostdlib \
+  xcrun clang++ -arch x86_64 -mmacosx-version-min=${MACOS_MIN:-26.0} -isysroot "$SDK" -nostdlib \
     -Xlinker -kext -Xlinker -no_data_const -lkmod -lkmodc++ -lcc_kext $OBJ/*.o \
     -o "$OUT/Contents/MacOS/$NAME" 2> >(grep -v "was built for newer" >&2)
   cp $SRC/Info.plist "$OUT/Contents/Info.plist"

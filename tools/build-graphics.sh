@@ -8,6 +8,8 @@ work=$(mktemp -d "$RUNNER_TEMP/graphics.XXXXXX")
 export MESA_DIR="$work/mesa" MESA_TARBALL="$work/mesa-$MESA_VERSION.tar.xz"
 export MESA="$MESA_DIR" NVSRC="$work/nvidia-macos-driver"
 export RUSTUP_TOOLCHAIN="$TRANSLATOR_RUSTC" CARGO_HOME="$work/cargo"
+# Compile the complete kit for Ventura. Loadability still depends on each guest's kernel and private frameworks.
+export MACOS_MIN=13.0
 
 curl -fsSL --retry 3 "$MESA_URL" -o "$MESA_TARBALL"
 echo "$MESA_SHA256  $MESA_TARBALL" | shasum -a 256 -c -
@@ -38,6 +40,7 @@ xcrun metal --version || xcodebuild -downloadComponent metalToolchain
 {
   echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
   echo "Venera $GITHUB_SHA"
+  echo "Graphics deployment target $MACOS_MIN"
   echo "$TRANSLATOR_REPO $revision"
   echo "$MESA_URL $MESA_SHA256"
   uname -m
