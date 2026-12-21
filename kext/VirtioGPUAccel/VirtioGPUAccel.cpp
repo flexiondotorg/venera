@@ -522,19 +522,25 @@ static void presentTick(OSObject *, IOTimerEventSource *) {
         // Not a twin a newer frame of its surface is being copied into right now (two twins a surface, core 0.5.8:
         // the surface's latest frame went into the same twin and isn't ready): that would show it half copied.
         int pick = -1;
+        uint32_t current[6] = {};
+        bool unchecked = false;
         for (int i = n - 1; i >= 0 && pick < 0; i--) {
             uint32_t now[6] = {};
             if (!core || !q[i].twin[4] ||
                 core->callPlatformFunction(gSymTwinFor, false, (void *)(uintptr_t)q[i].twin[5], now, nullptr,
                                            nullptr) != kIOReturnSuccess) {
+                unchecked = true;
                 pick = i;
             } else if ((int32_t)(now[5] - q[i].twin[4]) >= 0 &&
                        !(now[0] == q[i].twin[0] && now[4] != q[i].twin[4] && (int32_t)(now[5] - now[4]) < 0)) {
                 pick = i;
             }
+            if (i == n - 1 || pick == i) {
+                memcpy(current, now, sizeof(current));
+            }
         }
+        uint64_t waited = 0;
         if (pick < 0) {
-            uint64_t waited = 0;
             absolutetime_to_nanoseconds(mach_absolute_time() - q[0].sinceAbs, &waited);
             if (waited < 100000000ULL) {
                 gPresentTimer->setTimeoutUS(1000);
@@ -553,7 +559,8 @@ static void presentTick(OSObject *, IOTimerEventSource *) {
                                          gPending[drop].sinceAbs == q[pick].sinceAbs)) {
             drop++;
         }
-        if (drop < gPendingCount) {
+        const bool queued = drop < gPendingCount;
+        if (queued) {
             gFlipsSkipped += drop;
             drop++;
             memmove(gPending, gPending + drop, sizeof(PendingFlip) * (size_t)(gPendingCount - drop));
@@ -561,14 +568,24 @@ static void presentTick(OSObject *, IOTimerEventSource *) {
         }
         IOLockUnlock(gPresentLock);
         const uint64_t flipStart = mach_absolute_time();
+        IOReturn result = kIOReturnNotReady;
         if (core) {
-            core->callPlatformFunction(gSymScanoutBlob, false, (void *)(uintptr_t)t[0], (void *)(uintptr_t)t[1],
-                                       (void *)(uintptr_t)t[2], (void *)(uintptr_t)t[3]);
+            result = core->callPlatformFunction(gSymScanoutBlob, false, (void *)(uintptr_t)t[0], (void *)(uintptr_t)t[1],
+                                                (void *)(uintptr_t)t[2], (void *)(uintptr_t)t[3]);
         }
         gLastFlipAbs = mach_absolute_time();
         publishShown(t[5]);   // what the screen shows now (the plugin's display snapshots read it)
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(gLastFlipAbs - flipStart, &ns);
+        static unsigned incidents;
+        if ((waited || unchecked || !queued || result != kIOReturnSuccess) && incidents < 16) {
+            uint64_t at = 0, age = 0;
+            absolutetime_to_nanoseconds(flipStart, &at);
+            absolutetime_to_nanoseconds(flipStart - q[pick].sinceAbs, &age);
+            vlog("flipdiag %u at=%llu dt=%llu oldest=%llu age=%llu n=%d q=%d bypass=%d s=%u want=%u/%u cur=%u/%u/%u rc=%x",
+                 ++incidents, at, ns, waited, age, n, queued, unchecked, t[5], t[0], t[4], current[0], current[4],
+                 current[5], result);
+        }
         gLastFlipDurationNs = ns;
         paceMark(&gPaceFlip, gLastFlipAbs);
         paceBin(&gFlipDur, ns, kDurEdges);

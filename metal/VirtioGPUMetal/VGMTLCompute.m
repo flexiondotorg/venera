@@ -1820,13 +1820,13 @@ static void vg_surface_debug(VGMTLTexture *t, const uint8_t *p) {
 }
 - (void)finishWith:(MTLCommandBufferStatus)status fence:(VkFence)fence profile:(BOOL)profile {
     VGCALL("cb %p completing, status %lu", self, (unsigned long)status);
-    uint64_t dequeued = vg_now();
+    uint64_t dequeued = vg_now(), observed = 0;
     if (_submitted) {
         vg_perf(VG_PERF_CB_QUEUE, 0, dequeued - _submitted);
     }
     if (fence) {
         VkResult waited = vg_wait_for_fence(fence, profile);
-        uint64_t observed = vg_now();
+        observed = vg_now();
         vg_perf(VG_PERF_CB_WAIT, 0, observed - dequeued);
         gVk.vkDestroyFence(gVk.device, fence, NULL);
         if (_cb && waited == VK_SUCCESS) {
@@ -1843,10 +1843,26 @@ static void vg_surface_debug(VGMTLTexture *t, const uint8_t *p) {
         }
         _snapNumber = 0;
     }
+    uint64_t markStart = _twinFrames ? vg_now() : 0;
     if (_twinFrames && status == MTLCommandBufferStatusCompleted) {   // the kext may flip to these frames
         const uint32_t *pair = _twinFrames.bytes;
         for (NSUInteger i = 0; i < _twinFrames.length / (2 * sizeof(uint32_t)); i++) {
             vg_twin_mark(pair[2 * i], pair[2 * i + 1], YES, NULL);
+        }
+    }
+    if (_twinFrames) {
+        uint64_t markEnd = vg_now();
+        if (status != MTLCommandBufferStatusCompleted || markEnd - _submitted >= 50000000ULL) {
+            static unsigned incidents;
+            const uint32_t *pair = _twinFrames.bytes;
+            for (NSUInteger i = 0; i < _twinFrames.length / (2 * sizeof(uint32_t)); i++) {
+                if (__atomic_fetch_add(&incidents, 1, __ATOMIC_RELAXED) >= 32) {
+                    break;
+                }
+                vglog("flipdiag s=%u frame=%u submit=%llu dequeued=%llu fenceObserved=%llu mark=%llu-%llu status=%lu",
+                      pair[2 * i], pair[2 * i + 1], _submitted, dequeued, observed, markStart, markEnd,
+                      (unsigned long)status);
+            }
         }
     }
     _twinFrames = nil;
