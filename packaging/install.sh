@@ -218,6 +218,14 @@ fi
 
 # ---- 2. OpenCore ---------------------------------------------------------------------------------------------------
 pl() { plutil "$@" "$CONFIG"; }
+# Big Sur's plutil can extract XML, but not raw values.
+oc_read() {
+  local xml value
+  xml=$(pl -extract "$1" xml1 -o -) || return 1
+  value=$(xmllint --xpath "concat(name(/plist/*), ':', $3)" - <<<"$xml") || return 1
+  [ "${value%%:*}" = "$2" ] || return 1
+  printf '%s' "${value#*:}"
+}
 if [ $NO_OC = 0 ]; then
   # find_oc: the EFI partition with EFI/OC/config.plist (mounted for us when it wasn't) in FOUND, else empty
   find_oc() {
@@ -255,23 +263,29 @@ if [ $NO_OC = 0 ]; then
   [ -f "$CONFIG" ] || die "$CONFIG not found"
   plutil -lint "$CONFIG" >/dev/null || die "$CONFIG doesn't parse"
   say "OpenCore: $CONFIG"
+  OCARGS=$(oc_read "NVRAM.Add.$GUID.boot-args" string /plist/string) || die "can't read OpenCore boot-args"
+  N=$(oc_read Kernel.Add array 'count(/plist/array/*)') || die "can't read Kernel > Add"
+  for ((i=0; i<N; i++)); do
+    BUNDLE[$i]=$(oc_read "Kernel.Add.$i.BundlePath" string /plist/string) || die "can't read Kernel > Add > $i > BundlePath"
+  done
   BACKUP=$CONFIG.venera-$(date +%Y%m%d-%H%M%S)
-  run cp "$CONFIG" "$BACKUP"
+  run cp "$CONFIG" "$BACKUP" || die "can't back up $CONFIG"
   # oc_kext NAME COMMENT: NAME.kext copied into EFI/OC/Kexts, its Kernel > Add entry added or enabled
   oc_kext() {
     run rm -rf "$OC_ROOT/EFI/OC/Kexts/$1.kext"
     run cp -R "$PAYLOAD/OpenCore/$1.kext" "$OC_ROOT/EFI/OC/Kexts/"
-    N=$(pl -extract Kernel.Add raw -o -) || die "config.plist has no Kernel > Add"
     IDX=
     i=0
     while [ $i -lt "$N" ]; do
-      [ "$(pl -extract Kernel.Add.$i.BundlePath raw -o - 2>/dev/null)" = "$1.kext" ] && IDX=$i
+      [ "${BUNDLE[$i]}" = "$1.kext" ] && IDX=$i
       i=$((i + 1))
     done
     if [ -n "$IDX" ]; then
       run pl -replace Kernel.Add.$IDX.Enabled -bool YES
     else
-      run pl -insert Kernel.Add.$N -json "{\"Arch\":\"x86_64\",\"BundlePath\":\"$1.kext\",\"Comment\":\"$2\",\"Enabled\":true,\"ExecutablePath\":\"Contents/MacOS/$1\",\"MaxKernel\":\"\",\"MinKernel\":\"\",\"PlistPath\":\"Contents/Info.plist\"}"
+      run pl -insert Kernel.Add.$N -json "{\"Arch\":\"x86_64\",\"BundlePath\":\"$1.kext\",\"Comment\":\"$2\",\"Enabled\":true,\"ExecutablePath\":\"Contents/MacOS/$1\",\"MaxKernel\":\"\",\"MinKernel\":\"\",\"PlistPath\":\"Contents/Info.plist\"}" || die "can't add $1.kext"
+      BUNDLE[$N]=$1.kext
+      N=$((N + 1))
     fi
   }
   [ $TWO_PASS = 1 ] || oc_kext VirtioGPU "Venera core (virtio-gpu)"   # the first of two passes: the driver comes in the second
@@ -288,19 +302,20 @@ if [ $NO_OC = 0 ]; then
       CONSOLE=2
     fi
   elif [ $NO_AGENT = 1 ] && [ $GRAPHICS_ONLY = 0 ]; then
-    i=0; N=$(pl -extract Kernel.Add raw -o -)
+    i=0
     while [ $i -lt "$N" ]; do
-      case "$(pl -extract Kernel.Add.$i.BundlePath raw -o - 2>/dev/null)" in
+      case "${BUNDLE[$i]}" in
       VeneraConsole.kext | VeneraBalloon.kext) run pl -replace Kernel.Add.$i.Enabled -bool NO ;;
       esac
       i=$((i + 1))
     done
   fi
-  OCARGS=$(pl -extract "NVRAM.Add.$GUID.boot-args" raw -o - 2>/dev/null)
   NEW=
+  set -f
   for a in $OCARGS; do
     case $a in vgpuaccel=*) ;; *) NEW="$NEW $a" ;; esac
   done
+  set +f
   if [ $SET_SECURITY = 1 ]; then
     case " $NEW " in *" amfi_get_out_of_my_way=1 "*) ;; *) NEW="$NEW amfi_get_out_of_my_way=1" ;; esac
     if [ $NO_SYSVOL = 1 ]; then
@@ -314,7 +329,7 @@ if [ $NO_OC = 0 ]; then
   # OpenCore writes NVRAM.Add only over variables NVRAM.Delete lists (or that don't exist yet)
   for k in boot-args csr-active-config; do
     [ $k = csr-active-config ] && [ $SET_SECURITY = 0 ] && continue
-    if ! pl -extract "NVRAM.Delete.$GUID" raw -o - >/dev/null 2>&1; then
+    if ! pl -extract "NVRAM.Delete.$GUID" xml1 -o - >/dev/null 2>&1; then
       run pl -insert "NVRAM.Delete.$GUID" -json "[\"$k\"]"
     elif ! pl -extract "NVRAM.Delete.$GUID" xml1 -o - | grep -q "<string>$k</string>"; then
       run pl -insert "NVRAM.Delete.$GUID.0" -string $k

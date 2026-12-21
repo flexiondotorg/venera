@@ -84,7 +84,8 @@ if [ $AUTO = 1 ]; then
   for d in $(diskutil list physical | awk '/^\/dev\/disk/ {sub("/dev/", "", $1); print $1}'); do
     case "$USED" in *" $d "*) continue ;; esac
     [ "$(info "$d" "Read-Only Media")" = Yes ] && continue
-    b=$(diskutil info -plist "$d" 2>/dev/null | plutil -extract TotalSize raw -o - - 2>/dev/null || echo 0)
+    b=$(set -o pipefail; diskutil info -plist "$d" | plutil -extract TotalSize xml1 -o - - |
+      xmllint --xpath 'string(/plist/integer)' -) || continue
     [ "${b:-0}" -ge 30000000000 ] 2>/dev/null || continue
     CANDS="$CANDS $d"
   done
@@ -116,8 +117,10 @@ for v in /Volumes/*; do
   NAMES+=("$n")
 done
 state() {   # what is on volume $1: an installed macOS (its version), or none yet
-  local p="/Volumes/$1/System/Library/CoreServices/SystemVersion.plist"
-  if [ -f "$p" ]; then echo "macOS $(plutil -extract ProductVersion raw -o - "$p" 2>/dev/null)"
+  local p="/Volumes/$1/System/Library/CoreServices/SystemVersion.plist" version
+  if [ -f "$p" ]; then
+    version=$(plutil -extract ProductVersion xml1 -o - "$p" | xmllint --xpath 'string(/plist/string)' -)
+    echo "macOS ${version:-version unknown}"
   else echo "no macOS yet: macOS installs onto it, with Venera"; fi
 }
 if [ -z "$VOL" ]; then

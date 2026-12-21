@@ -169,6 +169,14 @@ fi
 
 # ---- OpenCore ------------------------------------------------------------------------------------------------------
 pl() { plutil "$@" "$CONFIG"; }
+# Big Sur's plutil can extract XML, but not raw values.
+oc_read() {
+  local xml value
+  xml=$(pl -extract "$1" xml1 -o -) || return 1
+  value=$(xmllint --xpath "concat(name(/plist/*), ':', $3)" - <<<"$xml") || return 1
+  [ "${value%%:*}" = "$2" ] || return 1
+  printf '%s' "${value#*:}"
+}
 if [ $NO_OC = 0 ]; then
   tries=0
   while [ -z "$OC_ROOT" ]; do
@@ -196,9 +204,13 @@ if [ $NO_OC = 0 ]; then
     say "OpenCore: not found; remove VirtioGPU.kext and vgpuaccel from its config.plist yourself"
   else
     CONFIG=$OC_ROOT/EFI/OC/config.plist
+    OCARGS=$(oc_read "NVRAM.Add.$GUID.boot-args" string /plist/string) || die "can't read OpenCore boot-args"
+    N=$(oc_read Kernel.Add array 'count(/plist/array/*)') || die "can't read Kernel > Add"
+    for ((i=0; i<N; i++)); do
+      BUNDLE[$i]=$(oc_read "Kernel.Add.$i.BundlePath" string /plist/string) || die "can't read Kernel > Add > $i > BundlePath"
+    done
     BACKUP=$CONFIG.venera-$(date +%Y%m%d-%H%M%S)
-    run cp "$CONFIG" "$BACKUP"
-    N=$(pl -extract Kernel.Add raw -o - 2>/dev/null || echo 0)
+    run cp "$CONFIG" "$BACKUP" || die "can't back up $CONFIG"
     i=$((N - 1))
     # VeneraVideo stays while the host still gives this VM its video device (1af4:1110): without it, Apple's VirtIO
     # driver takes the device and hangs on it, and the boot never publishes the OpenCore disk's partitions (round 11)
@@ -209,7 +221,7 @@ if [ $NO_OC = 0 ]; then
       say "  (install-host.sh --remove-vm VMID), start the VM again, then run this again to remove VeneraVideo too."
     fi
     while [ $i -ge 0 ]; do   # from the end: removing shifts the ones after
-      case "$(pl -extract Kernel.Add.$i.BundlePath raw -o - 2>/dev/null)" in
+      case "${BUNDLE[$i]}" in
       VirtioGPU.kext) run pl -remove Kernel.Add.$i ;;
       VeneraVideo.kext) [ $KEEP_VIDEO = 1 ] || run pl -remove Kernel.Add.$i ;;
       VeneraConsole.kext | VeneraBalloon.kext) [ $GRAPHICS_ONLY = 0 ] && run pl -remove Kernel.Add.$i ;;
@@ -219,11 +231,12 @@ if [ $NO_OC = 0 ]; then
     run rm -rf "$OC_ROOT/EFI/OC/Kexts/VirtioGPU.kext"
     [ $KEEP_VIDEO = 1 ] || run rm -rf "$OC_ROOT/EFI/OC/Kexts/VeneraVideo.kext"
     [ $GRAPHICS_ONLY = 0 ] && run rm -rf "$OC_ROOT/EFI/OC/Kexts/VeneraConsole.kext" "$OC_ROOT/EFI/OC/Kexts/VeneraBalloon.kext"
-    OCARGS=$(pl -extract "NVRAM.Add.$GUID.boot-args" raw -o - 2>/dev/null)
     NEW=
+    set -f
     for a in $OCARGS; do
       case $a in vgpuaccel=* | vgpuflipms=* | vgpugl=* | -vgpu*) ;; *) NEW="$NEW $a" ;; esac
     done
+    set +f
     run pl -replace "NVRAM.Add.$GUID.boot-args" -string "${NEW# }"
     [ $DRY = 1 ] || plutil -lint "$CONFIG" >/dev/null || {
       cp "$BACKUP" "$CONFIG"
