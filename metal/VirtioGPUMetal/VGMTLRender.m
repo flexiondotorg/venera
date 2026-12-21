@@ -521,6 +521,7 @@ static NSData *vg_tess_pipeline(VGMTLRenderPipelineState *p, MTLRenderPipelineDe
 }
 
 static BOOL vg_passlog(void);
+static int vg_passlog_on = -1;
 id<MTLRenderPipelineState> vg_new_render_pipeline(id<MTLDevice> device, MTLRenderPipelineDescriptor *d, NSError **error) {
     if (error) {
         *error = nil;
@@ -794,6 +795,7 @@ id<MTLRenderPipelineState> vg_new_render_pipeline(id<MTLDevice> device, MTLRende
     uint32_t _dbgDraws, _dbgRefused, _dbgSplits;
     NSMutableArray *_dbgUniforms;   // (name, stage, VkBuffer, offset) of each draw's buffer 0, copied out at endEncoding
     NSMutableString *_dbgSeq;
+    NSMutableDictionary *_dbgInline;   // setBytes allocations share an arena. Never read past this binding's upload.
     // Tessellation (5d): the buffer object behind each vertex slot (nil for setVertexBytes, whose memory is the command
     // buffer's arena), for its device address; the factor buffer and scale; a patch draw in progress (prepareDraw).
     __unsafe_unretained VGMTLBuffer *_vobj[kVGMaxBufferSlots];
@@ -836,9 +838,17 @@ static void vg_set_buffer(VGMTLCommandBuffer *cmd, vg_stage_bindings *t, id<MTLB
         }
     }
 }
-static void vg_set_bytes(VGMTLCommandBuffer *cmd, vg_stage_bindings *t, const void *bytes, NSUInteger len, NSUInteger i) {
-    if (i < kVGMaxBufferSlots && ![cmd upload:bytes length:len buffer:&t->buf[i] offset:&t->off[i]]) {
-        [cmd fail:@"setBytes: no upload memory"];
+static void vg_set_bytes(VGRenderEncoder *e, vg_stage_bindings *t, const void *bytes, NSUInteger len, NSUInteger i) {
+    if (i >= kVGMaxBufferSlots) {
+        return;
+    }
+    if (![e->_owner upload:bytes length:len buffer:&t->buf[i] offset:&t->off[i]]) {
+        [e->_owner fail:@"setBytes: no upload memory"];
+    } else if (vg_passlog_on == 1) {
+        if (!e->_dbgInline) {
+            e->_dbgInline = [NSMutableDictionary dictionary];
+        }
+        e->_dbgInline[@(i + (t == &e->_ft ? kVGMaxBufferSlots : 0))] = @[@((uint64_t)t->buf[i]), @(t->off[i]), @(len)];
     }
 }
 static void vg_set_texture(VGMTLCommandBuffer *cmd, vg_stage_bindings *t, id<MTLTexture> tex, NSUInteger i) {
@@ -900,10 +910,10 @@ static void vg_track_vertex(VGRenderEncoder *e, id<MTLBuffer> b, NSUInteger i) {
     }
 }
 - (void)setVertexBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {
-    vg_set_bytes(_owner, &_vt, p, n, i);
+    vg_set_bytes(self, &_vt, p, n, i);
     vg_track_vertex(self, nil, i);
 }
-- (void)setFragmentBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i { vg_set_bytes(_owner, &_ft, p, n, i); }
+- (void)setFragmentBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i { vg_set_bytes(self, &_ft, p, n, i); }
 - (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i { vg_set_texture(_owner, &_vt, t, i); }
 - (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i { vg_set_texture(_owner, &_ft, t, i); }
 - (void)setVertexSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i { vg_set_sampler(_owner, &_vt, s, i); }
@@ -1026,19 +1036,18 @@ static void vg_track_vertex(VGRenderEncoder *e, id<MTLBuffer> b, NSUInteger i) {
 // 400-pass budget starts over (vg_passlog_epoch).
 static int vg_passlog_epoch;
 static BOOL vg_passlog(void) {
-    static int on = -1;
     static uint64_t last;
     uint64_t now = vg_now();
-    if (on < 0 || now - last > 2000000000ull) {
+    if (vg_passlog_on < 0 || now - last > 2000000000ull) {
         BOOL vg_debug_flag(const char *name);
-        int was = on;
+        int was = vg_passlog_on;
         last = now;
-        on = vg_debug_flag("passlog");
-        if (on && was != 1) {
+        vg_passlog_on = vg_debug_flag("passlog");
+        if (vg_passlog_on && was != 1) {
             vg_passlog_epoch++;
         }
     }
-    return on;
+    return vg_passlog_on;
 }
 - (BOOL)prepareDraw:(MTLPrimitiveType)type {
     {
@@ -1653,6 +1662,158 @@ static VGMTLTexture *vg_fetch_blank(id<MTLDevice> dev, uint32_t width, uint32_t 
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count {
     [self drawPrimitives:type vertexStart:start vertexCount:count instanceCount:1 baseInstance:0];
 }
+
+// Encoding-time CPU snapshot only. Keep all bytes exact, including half attributes and near-boundary UVs.
+static NSString *vg_quad_bytes(const uint8_t *p, uint64_t n, uint64_t off, uint32_t count) {
+    if (!p || off >= n) {
+        return @"unavailable";
+    }
+    char hex[385];
+    count = MIN(MIN(count, 192u), n - off);
+    for (uint32_t i = 0; i < count; i++) {
+        uint8_t v = p[off + i];
+        hex[2 * i] = "0123456789abcdef"[v >> 4];
+        hex[2 * i + 1] = "0123456789abcdef"[v & 15];
+    }
+    hex[2 * count] = 0;
+    return @(hex);
+}
+
+static const uint8_t *vg_quad_map(VGRenderEncoder *e, vg_stage_bindings *t, uint32_t i, uint64_t *available) {
+    *available = 0;
+    if (i >= kVGMaxBufferSlots || !t->buf[i]) {
+        return NULL;
+    }
+    uint64_t off = t->off[i];
+    for (id obj in e->_owner->_keep) {
+        if ([obj isKindOfClass:[VGMTLBuffer class]]) {
+            VGMTLBuffer *b = obj;
+            if (b->_b.buffer == t->buf[i] && b->_b.map && off < MIN(b->_length, b->_b.size)) {
+                *available = MIN(b->_length, b->_b.size) - off;
+                return (const uint8_t *)b->_b.map + off;
+            }
+        }
+    }
+    NSArray *a = e->_dbgInline[@(i + (t == &e->_ft ? kVGMaxBufferSlots : 0))];
+    if ([a[0] unsignedLongLongValue] != (uint64_t)t->buf[i] || [a[1] unsignedLongLongValue] != off) {
+        return NULL;
+    }
+    for (int k = 0; k < e->_owner->_narena; k++) {
+        vg_buffer *b = &e->_owner->_arena[k];
+        if (b->buffer == t->buf[i] && b->map && off < b->size) {
+            *available = MIN([a[2] unsignedLongLongValue], b->size - off);
+            return (const uint8_t *)b->map + off;
+        }
+    }
+    return NULL;
+}
+
+- (void)dbgChroma:(VGMTLBuffer *)ib offset:(NSUInteger)off count:(NSUInteger)count type:(MTLIndexType)itype
+       baseVertex:(NSInteger)bv baseInstance:(NSUInteger)base {
+    VGMTLTexture *y = _ft.tex[3], *c = _ft.tex[5];
+    if (!y || !c || y->_width != 960 || y->_height != 540 || c->_width != 480 || c->_height != 270 ||
+        ![_pso->_name isEqualToString:@"fixed_vert_lpf_spc+fixed_frag_lpf_cpf"]) {
+        return;
+    }
+    unsigned mask = 0;
+    for (int j = 0; j < _pso->_nfb; j++) {
+        vg_binding b = _pso->_fb[j];
+        if (b.type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
+            mask |= b.binding == kVGTextureBase + 3 ? 1 : b.binding == kVGTextureBase + 5 ? 2 : 0;
+        }
+    }
+    if (mask != 3) {
+        return;
+    }
+    static int epoch, seen;
+    int n;
+    @synchronized([VGRenderEncoder class]) {
+        if (epoch != vg_passlog_epoch) {
+            epoch = vg_passlog_epoch;
+            seen = 0;
+        }
+        if (seen >= 32) {
+            return;
+        }
+        n = ++seen;
+    }
+    VGMTLTexture *yr = y->_parent ?: y, *cr = c->_parent ?: c;
+    vglog("chroma %d cb %p pso %p dst %p vp %a,%a %ax%a clip %d,%d %ux%u "
+          "t3 %p 960x540 pf%lu surf%u/%lu/%08x t5 %p 480x270 pf%lu surf%u/%lu/%08x",
+          n, _owner, _pso, _colorTex[0], _viewport.x, _viewport.y, _viewport.width, _viewport.height,
+          _scissor.offset.x, _scissor.offset.y, _scissor.extent.width, _scissor.extent.height,
+          y, (unsigned long)y->_pixelFormat, yr->_surface ? IOSurfaceGetID(yr->_surface) : 0, (unsigned long)yr->_plane,
+          yr->_surface ? (unsigned)IOSurfaceGetPixelFormat(yr->_surface) : 0,
+          c, (unsigned long)c->_pixelFormat, cr->_surface ? IOSurfaceGetID(cr->_surface) : 0, (unsigned long)cr->_plane,
+          cr->_surface ? (unsigned)IOSurfaceGetPixelFormat(cr->_surface) : 0);
+    for (int stage = 0; stage < 2; stage++) {
+        vg_stage_bindings *t = stage ? &_ft : &_vt;
+        vg_binding *bindings = stage ? _pso->_fb : _pso->_vb;
+        int buffers = 0;
+        for (int j = 0; j < (stage ? _pso->_nfb : _pso->_nvb); j++) {
+            vg_binding b = bindings[j];
+            uint32_t i = b.binding;
+            if (stage && b.type == VK_DESCRIPTOR_TYPE_SAMPLER) {
+                uint32_t slot = i - kVGSamplerBase;
+                VGMTLSamplerState *s = b.fixed ? vg_debug_fixed_sampler(b.fixed) : slot < kVGMaxSamplerSlots ? t->smp[slot] : nil;
+                if ([s isKindOfClass:[VGMTLSamplerState class]]) {
+                    vglog("chroma %d sampler binding%u %s min%u mag%u mip%u uv%u,%u metalPixel%u vkPixel%u",
+                          n, i, b.fixed ? "fixed" : "bound", s->_dbgMin, s->_dbgMag, s->_dbgMip, s->_dbgU, s->_dbgV,
+                          b.fixed ? s->_dbgStaticPixel : s->_dbgPixel, s->_dbgPixel);
+                } else {
+                    vglog("chroma %d sampler binding%u %s", n, i, b.fixed ? "unknown fixed" : "placeholder linear clamp");
+                }
+            } else if ((b.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || b.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) &&
+                       i < kVGMaxBufferSlots && buffers++ < 4) {
+                uint64_t len;
+                const uint8_t *p = vg_quad_map(self, t, i, &len);
+                vglog("chroma %d %c%u off%llu %s", n, stage ? 'f' : 'v', i, (unsigned long long)t->off[i],
+                      vg_quad_bytes(p, len, 0, 192).UTF8String);
+            }
+        }
+    }
+    uint32_t bytes = itype == MTLIndexTypeUInt16 ? 2 : 4;
+    uint64_t len = MIN(ib->_length, ib->_b.size);
+    uint32_t limit = MIN(count, 24u);
+    if (!ib->_b.map || off > len || limit > (len - off) / bytes) {
+        vglog("chroma %d indices unavailable", n);
+        return;
+    }
+    const uint8_t *indices = (const uint8_t *)ib->_b.map + off;
+    vglog("chroma %d idx%u count%lu bv%ld base%lu %s", n, bytes * 8, (unsigned long)count, (long)bv, (unsigned long)base,
+          vg_quad_bytes(indices, len - off, 0, limit * bytes).UTF8String);
+    for (uint32_t j = 0; j < MIN(_pso->_nvbind, 4u); j++) {
+        VkVertexInputBindingDescription v = _pso->_vbind[j];
+        const uint8_t *p = vg_quad_map(self, &_vt, v.binding, &len);
+        NSMutableString *attrs = [NSMutableString string];
+        for (uint32_t k = 0; k < _pso->_nvattr; k++) {
+            VkVertexInputAttributeDescription a = _pso->_vattr[k];
+            if (a.binding == v.binding) {
+                [attrs appendFormat:@" loc%u fmt%u +%u", a.location, a.format, a.offset];
+            }
+        }
+        vglog("chroma %d vertex%u stride%u rate%u%s", n, v.binding, v.stride, v.inputRate, attrs.UTF8String);
+        uint32_t unique[12], used = 0;
+        for (uint32_t k = 0; k < limit && used < 12; k++) {
+            uint32_t index = 0;
+            memcpy(&index, indices + bytes * k, bytes);
+            int64_t r = v.inputRate == VK_VERTEX_INPUT_RATE_INSTANCE ? (uint32_t)base : (int64_t)index + (int32_t)bv;
+            if (r < 0 || r > UINT32_MAX) {
+                continue;
+            }
+            uint32_t u = 0;
+            while (u < used && unique[u] != r) {
+                u++;
+            }
+            if (u == used) {
+                unique[used++] = (uint32_t)r;
+                vglog("chroma %d vertex%u row%u %s", n, v.binding, (uint32_t)r,
+                      vg_quad_bytes(p, len, (uint64_t)r * v.stride, v.stride ? MIN(v.stride, 96u) : 16).UTF8String);
+            }
+        }
+    }
+}
+
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexCount:(NSUInteger)count indexType:(MTLIndexType)itype
                   indexBuffer:(id<MTLBuffer>)ib indexBufferOffset:(NSUInteger)off instanceCount:(NSUInteger)instances
                    baseVertex:(NSInteger)baseVertex baseInstance:(NSUInteger)base {
@@ -1665,11 +1826,16 @@ static VGMTLTexture *vg_fetch_blank(id<MTLDevice> dev, uint32_t width, uint32_t 
         [_owner fail:@"drawIndexedPrimitives: not our index buffer"];
         return;
     }
-    if (vg_passlog() && _pso && [_pso->_name hasPrefix:@"path_exterior"]) {
-        if (!_dbgUniforms) {
-            _dbgUniforms = [NSMutableArray array];
+    if (vg_passlog() && _pso) {
+        if (type == MTLPrimitiveTypeTriangle && count && instances == 1) {
+            [self dbgChroma:(VGMTLBuffer *)ib offset:off count:count type:itype baseVertex:baseVertex baseInstance:base];
         }
-        [_dbgUniforms addObject:@[ _pso->_name, itype == MTLIndexTypeUInt16 ? @"ib16" : @"ib32", @((uint64_t)b), @(off) ]];
+        if ([_pso->_name hasPrefix:@"path_exterior"]) {
+            if (!_dbgUniforms) {
+                _dbgUniforms = [NSMutableArray array];
+            }
+            [_dbgUniforms addObject:@[ _pso->_name, itype == MTLIndexTypeUInt16 ? @"ib16" : @"ib32", @((uint64_t)b), @(off) ]];
+        }
     }
     if (count && instances && [self prepareDraw:type]) {
         [_owner->_keep addObject:ib];

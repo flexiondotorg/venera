@@ -147,6 +147,7 @@ VGMTLTexture *vg_new_zero_color_texture(id<MTLDevice> device, MTLTextureDescript
 @public
     VkSampler _sampler;
     id<MTLDevice> _dev;
+    uint8_t _dbgMin, _dbgMag, _dbgMip, _dbgU, _dbgV, _dbgPixel, _dbgStaticPixel;
 }
 @property(readonly) id<MTLDevice> device;
 @property(readonly) NSString *label;
@@ -170,6 +171,7 @@ typedef struct {
     VkDescriptorType type;
     VkSampler fixed;   // a constexpr sampler of the shader's own (the translator's StaticSampler), else VK_NULL_HANDLE
 } vg_binding;
+VGMTLSamplerState *vg_debug_fixed_sampler(VkSampler handle);
 // The shader's constexpr samplers onto its bindings, from the translator's reflection (VGMTLTexture.m).
 void vg_apply_static_samplers(NSDictionary *refl, vg_binding *bindings, int n);
 int vg_spirv_bindings(NSData *spv, uint32_t set, vg_binding *out, int max, NSString **error);

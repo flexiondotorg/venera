@@ -1396,6 +1396,12 @@ id<MTLSamplerState> vg_new_sampler(id<MTLDevice> device, MTLSamplerDescriptor *d
     }
     VGMTLSamplerState *s = [VGMTLSamplerState new];
     s->_dev = device;
+    s->_dbgMin = sci.minFilter;
+    s->_dbgMag = sci.magFilter;
+    s->_dbgMip = sci.mipmapMode;
+    s->_dbgU = sci.addressModeU;
+    s->_dbgV = sci.addressModeV;
+    s->_dbgPixel = sci.unnormalizedCoordinates;
     if (gVk.vkCreateSampler(gVk.device, &sci, NULL, &s->_sampler) != VK_SUCCESS) {
         return nil;
     }
@@ -1419,17 +1425,27 @@ static MTLCompareFunction vg_ss_compare(NSString *c) {
     NSUInteger i = [names indexOfObject:c ?: @"Never"];
     return i == NSNotFound ? MTLCompareFunctionNever : (MTLCompareFunction)i;
 }
+static NSMutableDictionary *vg_sampler_cache;
+static NSObject *vg_sampler_lock;
+VGMTLSamplerState *vg_debug_fixed_sampler(VkSampler handle) {
+    @synchronized(vg_sampler_lock) {
+        for (VGMTLSamplerState *s in vg_sampler_cache.objectEnumerator) {
+            if (s->_sampler == handle) {
+                return s;
+            }
+        }
+    }
+    return nil;
+}
 static VkSampler vg_static_sampler(NSDictionary *ss) {
-    static NSMutableDictionary *cache;
-    static NSObject *lock;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-      cache = [NSMutableDictionary dictionary];
-      lock = [NSObject new];
+      vg_sampler_cache = [NSMutableDictionary dictionary];
+      vg_sampler_lock = [NSObject new];
     });
     NSString *key = [ss[@"raw_words"] description] ?: [ss description];
-    @synchronized(lock) {
-        VGMTLSamplerState *hit = cache[key];
+    @synchronized(vg_sampler_lock) {
+        VGMTLSamplerState *hit = vg_sampler_cache[key];
         if (hit) {
             return hit->_sampler;
         }
@@ -1458,7 +1474,8 @@ static VkSampler vg_static_sampler(NSDictionary *ss) {
         if (!s) {
             return VK_NULL_HANDLE;
         }
-        cache[key] = s;
+        s->_dbgStaticPixel = [ss[@"coordinates"] isEqual:@"Pixel"];
+        vg_sampler_cache[key] = s;
         static int said;
         if (said++ < 4) {
             vglog("sampler: a shader's constexpr sampler (%s, %s coordinates)", [ss[@"min_filter"] UTF8String],
