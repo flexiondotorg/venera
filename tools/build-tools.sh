@@ -27,7 +27,7 @@ $CC -fobjc-arc -framework Foundation -framework Metal tools/mtlptr.m -o build/mt
 $CC -fobjc-arc -framework Foundation -framework Metal tools/mtltess.m -o build/mtltess
 $CC -fobjc-arc -framework Foundation -framework Metal tools/mtlcube.m -o build/mtlcube
 $CC -fobjc-arc -framework Foundation -framework Metal tools/mtlalign.m -o build/mtlalign
-$CC -fobjc-arc -framework Foundation -framework Metal -framework IOSurface tools/mtlregroup.m -o build/mtlregroup
+$CC -fobjc-arc -framework Foundation -framework Metal -framework IOSurface -framework CoreVideo tools/mtlregroup.m -o build/mtlregroup
 $CC -fobjc-arc -framework Foundation -framework Metal tools/mtlpipe.m -o build/mtlpipe
 $CC -fobjc-arc -framework Foundation -framework Metal tools/mtllifetime.m -o build/mtllifetime
 $CC -fobjc-arc -framework Foundation -framework Metal tools/mtlorder.m -o build/mtlorder

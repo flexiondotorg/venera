@@ -2045,8 +2045,8 @@ id<MTLTexture> vg_new_surface_texture(id<MTLDevice> device, MTLTextureDescriptor
     // to convert a user's picture for the login screen's list of users; refused, it converts on the CPU, and that
     // list showed no pictures. Integer texels carry the bits as they are. Such a regrouping is an image of its own,
     // kept in step with the plane's other images on the GPU (VGSurfaceGroup, round 23): 0.1.10 took them with only the
-    // CPU copy between them, and the Memoji picker's stickers came out striped and mixed up. A regrouping into
-    // normalized or float texels stays refused (VideoToolbox's 10-bit copy into RGBA16Unorm texels came out wrong).
+    // CPU copy between them, and the Memoji picker's stickers came out striped and mixed up. Preserve the refusal
+    // for 10-bit transfers into RGBA16Unorm. The 8-bit luma read below packs four adjacent bytes per texel.
     size_t eb = IOSurfaceGetBytesPerElementOfPlane(surface, plane);
     if (eb != f->bytes && vg_calltrace()) {
         vglog("regroup: sid=%u fourcc=%08x plane=%lu/%zu surface=%zux%zu eb=%zu bpr=%zu alloc=%zu "
@@ -2057,6 +2057,13 @@ id<MTLTexture> vg_new_surface_texture(id<MTLDevice> device, MTLTextureDescriptor
     }
     BOOL fits = eb == f->bytes ? d.width <= sw
                                : (vg_format_is_integer(d.pixelFormat) && eb && d.width * f->bytes <= sw * eb);
+    if (!fits && d.pixelFormat == MTLPixelFormatRGBA8Unorm && d.usage == MTLTextureUsageShaderRead &&
+        !plane && eb == 1 && IOSurfaceGetPixelFormat(surface) == '420f' && IOSurfaceGetPlaneCount(surface) == 2 &&
+        sw == bpr && sw % 4 == 0 && d.width && d.width == sw / 4 && sh && d.height == sh &&
+        bpr <= IOSurfaceGetAllocSize(surface) / sh && d.mipmapLevelCount == 1 && d.sampleCount == 1 &&
+        d.depth == 1 && d.arrayLength == 1) {
+        fits = YES;
+    }
     if (!fits || d.height > sh || bpr % f->bytes) {
         vglog("surface texture: %lux%lu format %lu doesn't fit surface %zux%zu, %zu bytes per row, %zu per element",
               (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.pixelFormat, sw, sh, bpr,

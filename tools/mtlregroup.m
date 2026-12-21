@@ -7,7 +7,9 @@
 //   B) a kernel writes RGBA32Uint 128x64, read at once through BGRA 512x64 by a blit to a buffer: every pixel
 //   C) ten rounds of A and B in a row, alternating, each with its own color, no waits between commits
 //   D) the CPU's copy after all that: the last round's color everywhere
+//   E) read the 420f luma plane as four normalised bytes per texel after a blit
 #import <Foundation/Foundation.h>
+#import <CoreVideo/CoreVideo.h>
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 
@@ -17,6 +19,10 @@ static NSString *const kSource =
      "kernel void read_words(texture2d<uint, access::read> t [[texture(0)]], device uint4 *out [[buffer(0)]],\n"
      "                       uint2 p [[thread_position_in_grid]]) {\n"
      "    if (p.x < t.get_width() && p.y < t.get_height()) out[p.y * t.get_width() + p.x] = t.read(p);\n"
+     "}\n"
+     "kernel void read_luma(texture2d<float, access::read> t [[texture(0)]], device uint4 *out [[buffer(0)]],\n"
+     "                      uint2 p [[thread_position_in_grid]]) {\n"
+     "    out[p.y * t.get_width() + p.x] = uint4(t.read(p) * 255.0f + 0.5f);\n"
      "}\n"
      "kernel void write_words(texture2d<uint, access::write> t [[texture(0)]], constant uint &w [[buffer(0)]],\n"
      "                        uint2 p [[thread_position_in_grid]]) {\n"
@@ -28,6 +34,68 @@ static int fails;
 static void check(BOOL ok, NSString *what) {
     printf("%s %s\n", ok ? "ok  " : "FAIL", what.UTF8String);
     fails += !ok;
+}
+
+static BOOL readLuma(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib) {
+    enum { bytes = W * W };
+    CVPixelBufferRef pb = NULL;
+    NSDictionary *attrs = @{(__bridge id)kCVPixelBufferIOSurfacePropertiesKey : @{}};
+    if (CVPixelBufferCreate(NULL, W, W, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                            (__bridge CFDictionaryRef)attrs, &pb) != kCVReturnSuccess) {
+        return NO;
+    }
+    IOSurfaceRef plane = CVPixelBufferGetIOSurface(pb);
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+                                                                                width:W height:W mipmapped:NO];
+    d.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> y = plane ? [dev newTextureWithDescriptor:d iosurface:plane plane:0] : nil;
+    d.pixelFormat = MTLPixelFormatRGBA8Unorm;
+    d.width = W / 4;
+    id<MTLTexture> packed = y ? [dev newTextureWithDescriptor:d iosurface:plane plane:0] : nil;
+    CVPixelBufferRelease(pb);
+    if (!packed) {
+        return NO;
+    }
+    id<MTLComputePipelineState> pipeline = [dev newComputePipelineStateWithFunction:
+        [lib newFunctionWithName:@"read_luma"] error:NULL];
+    id<MTLBuffer> src = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    id<MTLBuffer> out = [dev newBufferWithLength:bytes * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    if (!pipeline || !src || !out) {
+        return NO;
+    }
+    uint8_t *pattern = src.contents;
+    for (int i = 0; i < bytes; i++) {
+        pattern[i] = (uint8_t)(37 * i + 13 * (i / W) + (i >> 8));
+    }
+    memset(out.contents, 0xff, out.length);
+    id<MTLCommandBuffer> write = [q commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [write blitCommandEncoder];
+    [blit copyFromBuffer:src sourceOffset:0 sourceBytesPerRow:W sourceBytesPerImage:bytes
+              sourceSize:MTLSizeMake(W, W, 1) toTexture:y destinationSlice:0 destinationLevel:0
+       destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [blit endEncoding];
+    [write commit];
+    id<MTLCommandBuffer> read = [q commandBuffer];
+    id<MTLComputeCommandEncoder> ce = [read computeCommandEncoder];
+    [ce setComputePipelineState:pipeline];
+    [ce setTexture:packed atIndex:0];
+    [ce setBuffer:out offset:0 atIndex:0];
+    [ce dispatchThreads:MTLSizeMake(W / 4, W, 1) threadsPerThreadgroup:MTLSizeMake(16, 4, 1)];
+    [ce endEncoding];
+    [read commit];
+    [read waitUntilCompleted];
+    [write waitUntilCompleted];
+    if (read.status != MTLCommandBufferStatusCompleted || write.status != MTLCommandBufferStatusCompleted) {
+        return NO;
+    }
+    const uint32_t *pixels = out.contents;
+    for (int i = 0; i < bytes; i++) {
+        if (pixels[i] != pattern[i]) {
+            printf("     luma %d,%d is %u, expected %u\n", i % W, i / W, pixels[i], pattern[i]);
+            return NO;
+        }
+    }
+    return YES;
 }
 
 int main(void) {
@@ -159,6 +227,7 @@ int main(void) {
         }
         IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
         check(same, [NSString stringWithFormat:@"D: the surface's CPU copy holds the last round (%08x)", last]);
+        check(readLuma(dev, q, lib), @"E: a 512x512 luma blit read immediately as 128x512 RGBA8Unorm");
         printf(fails ? "mtlregroup: FAIL (%d)\n" : "mtlregroup: PASS\n", fails);
         CFRelease(s);
         return fails != 0;
