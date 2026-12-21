@@ -17,6 +17,7 @@ for cls in contexts:
 
 declarations = contexts.copy()
 definitions = contexts.copy()
+pageoff = 0
 for line in sys.stdin:
     if line.startswith("#define NM_TAHOE_FWD_VG"):
         owner = line.split()[1].removeprefix("NM_TAHOE_FWD_")
@@ -33,7 +34,14 @@ for line in sys.stdin:
             if shift.pop((cls, method)) != int(offset):
                 sys.exit(f"Unexpected offset for {cls}::{method}: {offset}")
             line = line[:match.start(3)] + str(int(offset) - 8) + line[match.end(3):]
-    sys.stdout.write(line.replace("68 forwarded slots", "64 forwarded slots"))
+    sys.stdout.write(line.replace("68 forwarded slots", "65 forwarded slots"))
+    # 19H15 exports the base vtable but not the four-argument pageoff at +0x1d8.
+    if "pageoff(IOAccelEvent* a0, bool a1, bool* a2)" in line:
+        if match and match.groups() != ("VGResource", "pageoff", "464"):
+            sys.exit("Unexpected three-argument pageoff slot")
+        overload = line.replace("bool* a2)", "bool* a2, unsigned long long a3)")
+        sys.stdout.write(overload.replace("*464(%r11)", "*472(%r11)"))
+        pageoff += 1
 
-if declarations or definitions or shift:
+if declarations or definitions or shift or pageoff != 2:
     sys.exit("Missing expected forwarding entries for Catalina")
