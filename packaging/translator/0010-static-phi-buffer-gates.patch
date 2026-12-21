@@ -1,0 +1,131 @@
+Venera's change to NullMoth's metal2vulkan translator (LGPL-3.0-or-later, packaging/UPSTREAM's TRANSLATOR_COMMIT):
+when straight-line evaluation cannot resolve a buffer gate, use the existing bounded static initialiser
+interpreter to follow the selected phi predecessor. Otherwise the shader can select a buffer that reflection
+omits and read a zero vector instead of the bound data.
+
+--- a/translator/translator/src/meta/globals.rs
++++ b/translator/translator/src/meta/globals.rs
+@@ -36,5 +36,9 @@
+
+ pub(super) fn static_init_int_global_values(ll: &str) -> HashMap<String, u32> {
+-    static_init_global_values(ll)
++    int_globals(static_init_global_values(ll))
++}
++
++fn int_globals(values: HashMap<String, StaticValue>) -> HashMap<String, u32> {
++    values
+         .into_iter()
+         .filter_map(|(global, value)| match value {
+@@ -856,4 +860,17 @@
+ }
+
++pub(super) fn static_init_phi_gates(ll: &str) -> Option<HashMap<String, u32>> {
++    let mut inits = function_bodies(ll).into_iter().filter(|(init, _)| *init);
++    let (_, body) = inits.next()?;
++    if inits.next().is_some() || !ll.lines().skip(body.start).take(body.len()).any(|line| line.contains(" = phi ")) {
++        return None;
++    }
++    let explicit = crate::native::explicit_llvm_slots(ll);
++    let lines = explicit.as_deref().unwrap_or(ll).lines().collect::<Vec<_>>();
++    let globals = parse_static_global_initializers(ll);
++    let (_, memory) = run_static_init(&lines, body, &candidate_structs(ll), &globals, &Layouts::new(ll))?;
++    Some(int_globals(memory))
++}
++
+ fn run_static_init(
+     lines: &[&str],
+@@ -862,5 +879,5 @@
+     globals: &HashMap<String, StaticValue>,
+     layouts: &Layouts,
+-) -> Option<HashMap<String, Vec<FieldStore>>> {
++) -> Option<(HashMap<String, Vec<FieldStore>>, HashMap<String, StaticValue>)> {
+     // blocks: label -> instruction lines (a multi-line switch is joined into one line)
+     let mut order: Vec<String> = Vec::new();
+@@ -909,5 +926,5 @@
+             }
+             if inst == "ret void" {
+-                return Some(fields);
++                return Some((fields, memory));
+             }
+             if let Some(rest) = inst.strip_prefix("br ") {
+@@ -1081,5 +1098,5 @@
+     let globals = parse_static_global_initializers(ll);
+     let layouts = Layouts::new(ll);
+-    let fields = run_static_init(&lines, inits[0].1.clone(), &structs, &globals, &layouts)?;
++    let (fields, _) = run_static_init(&lines, inits[0].1.clone(), &structs, &globals, &layouts)?;
+     if fields.is_empty() {
+         return None;
+--- a/translator/translator/src/meta/mod.rs
++++ b/translator/translator/src/meta/mod.rs
+@@ -1515,10 +1515,18 @@
+     let nodes = collect_nodes(ll);
+     let static_int_globals = static_init_int_global_values(ll);
++    let phi_gates = std::cell::LazyCell::new(|| globals::static_init_phi_gates(ll));
+     let marker = "!\"air.function_constant\"";
+     let mut output = String::with_capacity(ll.len());
+
+     for line in ll.split_inclusive('\n') {
+-        let value = function_constant_gate_global(line, &nodes)
+-            .and_then(|global| static_int_globals.get(&global).copied());
++        // An unresolved buffer gate drops its descriptor. A phi needs the actual predecessor.
++        let value = function_constant_gate_global(line, &nodes).and_then(|global| {
++            static_int_globals.get(&global).copied().or_else(|| {
++                if primary_role(&role_strings(line)) != Some("buffer") {
++                    return None;
++                }
++                phi_gates.as_ref()?.get(&global).copied()
++            })
++        });
+         match value {
+             Some(0) => {
+--- a/translator/translator/src/native/tests/interface.rs
++++ b/translator/translator/src/native/tests/interface.rs
+@@ -64,4 +64,48 @@
+
+ #[test]
++fn a_static_phi_selects_the_specialised_vertex_buffer() {
++    let ll = r#"
++target triple = "spirv-unknown-vulkan1.2"
++@count.MTL_FC_INIT_0_h = internal addrspace(2) externally_initialized constant i8 undef, align 1
++@enabled = internal addrspace(2) global i8 0, align 1
++@fallback = internal addrspace(2) constant <4 x float> zeroinitializer, align 16
++define internal void @init() section "air.static_init" {
++  %1 = load i8, ptr addrspace(2) @count.MTL_FC_INIT_0_h
++  %2 = icmp ne i8 %1, 0
++  br i1 %2, label %3, label %4
++; <label>:3:
++  br label %4
++; <label>:4:
++  %5 = phi i8 [ 0, %0 ], [ 1, %3 ]
++  store i8 %5, ptr addrspace(2) @enabled
++  ret void
++}
++define <{ <4 x float> }> @v(ptr addrspace(2) %buffer) {
++  %gate = load i8, ptr addrspace(2) @enabled
++  %use = icmp ne i8 %gate, 0
++  %ptr = select i1 %use, ptr addrspace(2) %buffer, ptr addrspace(2) @fallback
++  %v = load <4 x float>, ptr addrspace(2) %ptr, align 16
++  %out = insertvalue <{ <4 x float> }> undef, <4 x float> %v, 0
++  ret <{ <4 x float> }> %out
++}
++!air.vertex = !{!0}
++!0 = !{ptr @v, !1, !3}
++!1 = !{!2}
++!2 = !{!"air.position", !"air.arg_type_name", !"float4"}
++!3 = !{!4}
++!4 = !{i32 0, !"air.function_constant", !5, !"air.buffer", !"air.location_index", i32 3, i32 1, !"air.read", !"air.arg_type_name", !"float4"}
++!5 = !{ptr addrspace(2) @enabled, !"bool", !"enabled"}
++"#;
++    for count in [0, 1] {
++        let (spv, reflection) = crate::translate_sanitized_native_specialized_reflected_with_options(
++            ll, Stage::Vertex, &std::env::temp_dir(), passes::TransformOptions::default(),
++            &[(0, vec![count])],
++        ).expect("specialised vertex buffer");
++        assert_eq!(reflection.bindings.len(), usize::from(count));
++        assert_eq!(descriptor_locations(&load_bytes(&spv).unwrap()).contains(&(0, 3)), count != 0);
++    }
++}
++
++#[test]
+ fn caller_selected_layout_separates_independently_translated_vertex_and_fragment_resources() {
+     let vertex = r#"
