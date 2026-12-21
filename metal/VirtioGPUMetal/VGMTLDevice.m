@@ -293,10 +293,10 @@ id vg_compute_reflection(id<MTLFunction> fn);   // VGMTLReflection.m
     } else {
         vglog("  no -initLimits: table-served limits stay 0");
     }
-    // Big Sur through Sonoma need CoreGraphics loaded to select the default device after enumeration.
+    // Catalina through Sonoma need CoreGraphics loaded to select the default device after enumeration.
     // The process policy above also admits clients without VGMTL_ENABLE.
-    NSInteger major = NSProcessInfo.processInfo.operatingSystemVersion.majorVersion;
-    if (major >= 11 && major <= 14) {
+    NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
+    if ((os.majorVersion == 10 && os.minorVersion == 15) || (os.majorVersion >= 11 && os.majorVersion <= 14)) {
         static dispatch_once_t once;
         dispatch_once(&once, ^{
             if (!dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY | RTLD_LOCAL)) {
