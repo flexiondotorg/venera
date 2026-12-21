@@ -952,6 +952,7 @@ bool VirtioGPU::setScanout(IOBufferMemoryDescriptor *memory, uint32_t width, uin
     }
     if (ok) {
         scanoutBlob_ = 0;   // a new mode: the framebuffer's own resource is on screen again
+        clock_get_uptime(&modeSinceAbs_);
         scanoutResource_ = resource;
         scanoutWidth_ = width;
         scanoutHeight_ = height;
@@ -970,12 +971,18 @@ bool VirtioGPU::setScanout(IOBufferMemoryDescriptor *memory, uint32_t width, uin
 }
 
 bool VirtioGPU::setScanoutBlob(uint32_t resource, uint32_t width, uint32_t height, uint32_t stride, uint32_t offset,
-                               uint32_t surface, uint32_t frame) {
+                               uint32_t surface, uint32_t frame, VGPUFlipRequest *request) {
     if (!scanoutLock_) {
         return false;
     }
     IOLockLock(scanoutLock_);
     if (stopping_ || !ready()) {
+        IOLockUnlock(scanoutLock_);
+        return false;
+    }
+    // A late completion can even match the geometry again after two mode changes.
+    if (request && request->transactionAbs < modeSinceAbs_) {
+        request->superseded = true;
         IOLockUnlock(scanoutLock_);
         return false;
     }
@@ -1468,7 +1475,11 @@ IOReturn VirtioGPU::callPlatformFunction(const OSSymbol *name, bool wait, void *
         if (!t || !t[0] || !t[5] || !twinLock_) {
             return kIOReturnBadArgument;
         }
-        return setScanoutBlob(t[0], t[1], t[2], t[3], 0, t[5], t[4]) ? kIOReturnSuccess : kIOReturnError;
+        auto *request = static_cast<VGPUFlipRequest *>(p2);
+        if (setScanoutBlob(t[0], t[1], t[2], t[3], 0, t[5], t[4], request)) {
+            return kIOReturnSuccess;
+        }
+        return request && request->superseded ? kIOReturnAborted : kIOReturnError;
     }
     if (name->isEqualTo(kVGPUScanoutBlob)) {
         return setScanoutBlob((uint32_t)(uintptr_t)p1, (uint32_t)(uintptr_t)p2, (uint32_t)(uintptr_t)p3,

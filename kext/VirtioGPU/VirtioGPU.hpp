@@ -45,7 +45,7 @@ public:
     // it; resource 0 puts the framebuffer's own 2D resource back. While a blob is shown, flush() of the 2D resource
     // does nothing (nothing of it is on screen).
     bool setScanoutBlob(uint32_t resource, uint32_t width, uint32_t height, uint32_t stride, uint32_t offset,
-                        uint32_t surface = 0, uint32_t frame = 0);
+                        uint32_t surface = 0, uint32_t frame = 0, struct VGPUFlipRequest *request = nullptr);
     uint32_t scanoutBlob() const { return scanoutBlob_; }
 
     // Stage 5c: blob twins of IOSurfaces (kVGUCSetTwin). Clients register so a twin can be checked against the
@@ -170,6 +170,7 @@ private:
     uint32_t height_ = 0;
     OSData *edid_ = nullptr;
     uint32_t scanoutResource_ = 0;
+    uint64_t modeSinceAbs_ = 0;
     volatile uint32_t nextResource_ = 1;
     uint32_t scanoutWidth_ = 0;
     uint32_t scanoutHeight_ = 0;

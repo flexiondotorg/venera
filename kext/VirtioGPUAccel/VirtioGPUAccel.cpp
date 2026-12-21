@@ -434,6 +434,7 @@ static bool gFlipActive;
 struct PendingFlip {
     uint32_t twin[6];   // resource, width, height, stride, the frame wanted, surface
     uint64_t sinceAbs;
+    uint64_t transactionAbs;   // before the twin and mode lookups, not the queue ordering key
     bool deferred;
 };
 static const int kPendingMax = 8;
@@ -586,8 +587,9 @@ static void presentTick(OSObject *, IOTimerEventSource *) {
         }
         const uint64_t flipStart = mach_absolute_time();
         IOReturn result = kIOReturnNotReady;
+        VGPUFlipRequest request = {q[pick].transactionAbs, false};
         if (!invalid) {
-            result = core->callPlatformFunction(gSymScanoutTwin, false, t, nullptr, nullptr, nullptr);
+            result = core->callPlatformFunction(gSymScanoutTwin, false, t, &request, nullptr, nullptr);
         }
         const uint64_t end = mach_absolute_time();
         if (!invalid) {
@@ -604,6 +606,8 @@ static void presentTick(OSObject *, IOTimerEventSource *) {
                 gFlipsSkipped += older;
                 gPendingCount -= older;
                 memmove(gPending, gPending + older, sizeof(PendingFlip) * (size_t)gPendingCount);
+            } else if (request.superseded) {
+                gFlipsSkipped++;
             }
             gFlipActive = false;
             IOLockWakeup(gPresentLock, &gFlipActive, false);
@@ -619,6 +623,9 @@ static void presentTick(OSObject *, IOTimerEventSource *) {
             vlog("flipdiag %u at=%llu dt=%llu oldest=%llu age=%llu n=%d invalid=%d s=%u want=%u/%u cur=%u/%u/%u rc=%x",
                  ++incidents, at, ns, waited, age, n, invalid, t[5], t[0], t[4], current[0], current[4],
                  current[5], result);
+        }
+        if (request.superseded) {
+            continue;
         }
         if (result != kIOReturnSuccess) {
             gFlipsFailed++;
@@ -636,7 +643,7 @@ static void presentTick(OSObject *, IOTimerEventSource *) {
     }
 }
 
-static bool queueFlip(const uint32_t twin[6], uint32_t surface) {
+static bool queueFlip(const uint32_t twin[6], uint32_t surface, uint64_t transactionAbs) {
     if (!gPresentLock) {
         return false;
     }
@@ -655,6 +662,7 @@ static bool queueFlip(const uint32_t twin[6], uint32_t surface) {
     p->twin[4] = twin[4];   // the frame last submitted into this twin: the one this transaction shows
     p->twin[5] = surface;
     p->sinceAbs = mach_absolute_time();
+    p->transactionAbs = transactionAbs;
     p->deferred = false;
     IOTimerEventSource *timer = gPresentTimer;
     timer->retain();
@@ -701,7 +709,7 @@ public:
         return gIop ? kIOReturnSuccess : kIOReturnUnsupported;
     }
     IOReturn performTransaction(IOAccelDisplayPipeTransaction2 *txn) APPLE_KEXT_OVERRIDE;
-    IOReturn performTransactionTimed(IOAccelDisplayPipeTransaction2 *txn);
+    IOReturn performTransactionTimed(IOAccelDisplayPipeTransaction2 *txn, uint64_t transactionAbs);
     bool isTransactionComplete(IOAccelDisplayPipeTransaction2 *) APPLE_KEXT_OVERRIDE { return true; }   // copied synchronously
     // 5b probes: which of the family's pipe entry points WindowServer drives (first calls logged, then the base class).
     void gates(const char *why) {
@@ -819,7 +827,7 @@ static SInt64 gIopNs = 0, gIopMaxNs = 0, gIopFirstAbs = 0, gIopLastAbs = 0;
 
 IOReturn VGDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn) {
     uint64_t t0 = mach_absolute_time();
-    IOReturn r = performTransactionTimed(txn);
+    IOReturn r = performTransactionTimed(txn, t0);
     uint64_t t1 = mach_absolute_time(), ns = 0;
     absolutetime_to_nanoseconds(t1 - t0, &ns);
     OSAddAtomic64((SInt64)ns, &gIopNs);
@@ -833,7 +841,7 @@ IOReturn VGDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn) 
     return r;
 }
 
-IOReturn VGDisplayPipe::performTransactionTimed(IOAccelDisplayPipeTransaction2 *txn) {
+IOReturn VGDisplayPipe::performTransactionTimed(IOAccelDisplayPipeTransaction2 *txn, uint64_t transactionAbs) {
     if (OSAddAtomic64(1, &gIopCalls) % 60 == 0) {
         iopPublishCounts();
     }
@@ -893,7 +901,7 @@ IOReturn VGDisplayPipe::performTransactionTimed(IOAccelDisplayPipeTransaction2 *
             fb->callPlatformFunction(gSymScanoutInfo, false, &qi, nullptr, nullptr, nullptr) == kIOReturnSuccess &&
             qi.width == W && qi.height == H) {
             paceMark(&gPaceTxn, mach_absolute_time());
-            if (!queueFlip(twin, surface)) {
+            if (!queueFlip(twin, surface, transactionAbs)) {
                 IOPFAIL(kIOReturnNotReady, "present loop unavailable for blob %u", twin[0]);
             }
             SInt64 n = OSAddAtomic64(1, &gIopBlob);

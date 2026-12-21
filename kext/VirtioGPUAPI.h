@@ -52,6 +52,12 @@ struct VGPUTwinCheck {
     unsigned resource;
     bool supported;
 };
+// Optional p2 of kVGPUScanoutTwin with p1 non-null. The core sets superseded only if a
+// successful modeset replaced the scanout after the display transaction began.
+struct VGPUFlipRequest {
+    uint64_t transactionAbs;
+    bool superseded;
+};
 #define kVGPUTwinFor "vgpu.twinFor"
 // p1 = uint32_t[6] {resource, width, height, stride, frame, surface}. Recheck before switching scanout.
 // p1 null: detach the present timer in p2 when its work loop stops.
