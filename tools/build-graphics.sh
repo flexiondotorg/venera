@@ -61,11 +61,17 @@ tools/build-translator.sh
 cmp "$NVSRC/translator/wrapper/Cargo.lock" build/translator-src/translator/wrapper/Cargo.lock
 tools/build-metal.sh
 tools/build-tools.sh
+xcrun clang -arch x86_64 -mmacosx-version-min=10.14 -std=c11 -O2 -Wall -Wextra -Werror \
+  -fno-builtin-memcpy -fno-builtin-memset -I"$MESA_DIR/include" tools/vkmem.c -o build/vkmem
+shasum -a 256 tools/vkmem.c tools/triangle/* >> dist/manifest.txt
 bash packaging/graphics.sh "$PWD/build/Venera-graphics"
 cd build/Venera-graphics
 mkdir fixtures
-cp ../{vgputest,vkprobe,vkexec,acceltest,blobtest,dragtest,modetest,teartest,pngdiff,wininfo,citest,carender} ../mtl* fixtures/
-for tool in fixtures/*; do codesign -f -s - "$tool"; done
+cp ../{vgputest,vkprobe,vkexec,vkmem,acceltest,blobtest,dragtest,modetest,teartest,pngdiff,wininfo,citest,carender} ../mtl* fixtures/
+tools=(fixtures/*)
+for tool in "${tools[@]}"; do codesign -f -s - "$tool"; done
+bash ../../tools/triangle/build.sh fixtures/triangle
+tools+=(fixtures/triangle/control/triangle fixtures/triangle/{cli.bundle,triangle.app}/Contents/MacOS/triangle)
 cp ../{compute,render}.metallib ../../tools/apptest/{gpu-page,canvas-colors}.html fixtures/
 
 bundle=payload/GPUBundles/VirtioGPUMetal.bundle
@@ -77,11 +83,13 @@ for lib in libvulkan_virtio.dylib libnvmtl_translate.dylib; do
   cmp "../VirtioGPUMetal.bundle/Contents/Resources/$lib" "$bundle/Contents/Resources/$lib"
 done
 
-for binary in payload/{OpenCore,Extensions}/*.kext/Contents/MacOS/* "$bundle"/Contents/{MacOS/*,Resources/*.dylib} fixtures/*; do
-  case "$binary" in *.metallib|*.html) continue ;; esac
+for binary in payload/{OpenCore,Extensions}/*.kext/Contents/MacOS/* "$bundle"/Contents/{MacOS/*,Resources/*.dylib} "${tools[@]}"; do
   echo "Checking $binary"
   lipo "$binary" -verify_arch x86_64
-  case "$binary" in fixtures/*|*.dylib) codesign --verify --strict "$binary" ;; esac
+  case "$binary" in
+    */Contents/MacOS/*) ;; # Verified with the enclosing bundle.
+    *) codesign --verify --strict "$binary" ;;
+  esac
   {
     file "$binary"
     shasum -a 256 "$binary"
