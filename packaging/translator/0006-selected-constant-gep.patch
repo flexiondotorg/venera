@@ -1,0 +1,52 @@
+Venera's change to NullMoth's metal2vulkan translator (LGPL-3.0-or-later, packaging/UPSTREAM's TRANSLATOR_COMMIT):
+when a pointer select chooses between an element of a constant array and a buffer, the element address can be a
+getelementptr constant expression. Materialise it in the current instruction list for both a direct load and an
+indexed access through the selected pointer. QuartzCore's vertex shaders use both on Catalina, Big Sur and Monterey.
+
+--- a/translator/translator/src/native/emitter/pointers/raw_select.rs
++++ b/translator/translator/src/native/emitter/pointers/raw_select.rs
+@@ -143,5 +143,5 @@
+         if let Some(pointee) = self.pointer_pointee_for_value(value)? {
+             if types_compatible(&self.resolve_type(&pointee)?, load_ty) {
+-                return self.value_id(value, pointer_ty);
++                return self.value_id_in(value, pointer_ty, instructions);
+             }
+         }
+--- a/translator/translator/src/native/emitter/pointers/select_gep.rs
++++ b/translator/translator/src/native/emitter/pointers/select_gep.rs
+@@ -768,5 +768,5 @@
+         instructions: &mut Vec<Instruction>,
+     ) -> Result<Word, String> {
+-        let base = self.value_id(base_value, base_ty)?;
++        let base = self.value_id_in(base_value, base_ty, instructions)?;
+         let pointee_resolved = self.resolve_type(pointee)?;
+         let base_pointee = match base_value {
+--- a/translator/translator/src/native/tests/buffers.rs
++++ b/translator/translator/src/native/tests/buffers.rs
+@@ -10256,4 +10256,26 @@
+
+ #[test]
++fn native_pointer_select_loads_a_constant_array_element_and_its_neighbour() {
++    let ll = r#"
++target triple = "spirv-unknown-vulkan1.2"
++@defaults = internal addrspace(2) constant [2 x <4 x float>] zeroinitializer, align 16
++
++define <4 x float> @main(ptr addrspace(2) %colours, i1 %use_defaults) {
++entry:
++  %p = select i1 %use_defaults, ptr addrspace(2) getelementptr inbounds ([2 x <4 x float>], ptr addrspace(2) @defaults, i64 0, i64 0), ptr addrspace(2) %colours
++  %first = load <4 x float>, ptr addrspace(2) %p, align 16
++  %q = getelementptr inbounds <4 x float>, ptr addrspace(2) %p, i64 1
++  %second = load <4 x float>, ptr addrspace(2) %q, align 16
++  %sum = fadd <4 x float> %first, %second
++  ret <4 x float> %sum
++}
++"#;
++    let spv = emit_vulkan_spirv(ll).expect("native emit");
++    let asm = disassemble(&spv).expect("disassemble");
++    assert_eq!(asm.matches("OpLoad").count(), 4, "{asm}");
++    assert_eq!(asm.matches("OpSelect").count(), 2, "{asm}");
++}
++
++#[test]
+ fn native_inlined_helper_forwards_mixed_storage_pointer_select() {
+     let ll = r#"
