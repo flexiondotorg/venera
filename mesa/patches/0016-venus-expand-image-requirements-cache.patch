@@ -1,0 +1,21 @@
+From: Martin Wimpress <code@wimpress.io>
+Date: Mon, 21 Dec 2026 14:25:53 +0000
+Subject: [PATCH] venus: expand the bounded image requirements cache
+
+IconServices repeatedly creates textures with the same formats and extents.
+Compare a larger exact-key LRU against the original 500-entry capacity.
+
+Refs: WW-1045
+---
+diff --git a/src/virtio/vulkan/vn_image.c b/src/virtio/vulkan/vn_image.c
+index 72255be..e0f30fe 100644
+--- a/src/virtio/vulkan/vn_image.c
++++ b/src/virtio/vulkan/vn_image.c
+@@ -22,6 +22,6 @@
+ #include "vn_physical_device.h"
+ #include "vn_wsi.h"
+
+-#define IMAGE_REQS_CACHE_MAX_ENTRIES 500
++#define IMAGE_REQS_CACHE_MAX_ENTRIES 4096
+
+ /* image commands */
