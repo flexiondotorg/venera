@@ -437,73 +437,138 @@ static uint32_t vg_lockwait_subscribe(int *token) {
         });
 }
 
-// IOSurfaceLock advances the seed before the CPU copy. A separate key per write keeps overlapping
-// submissions, including writers in different processes, from clearing each other's publication.
+// Each submission has its own publication. Mark it copying before advancing the
+// IOSurface seed: a dead pending writer never touched the bytes, unlike a dead
+// copying writer. Keep the latter until a healthy full overwrite replaces it.
 static NSString *const kVgWriting = @"VeneraWriting.";
-static NSString *const kVgInvalidSeed = @"VeneraInvalidSeed";
+
+static pid_t vg_writer_pid(id key) {
+    return [key isKindOfClass:[NSString class]] && [key hasPrefix:kVgWriting]
+        ? [[key substringFromIndex:kVgWriting.length] intValue] : 0;
+}
+
+static BOOL vg_writer_dead(pid_t pid) {
+    return kill(pid, 0) < 0 && errno == ESRCH;   // EPERM (including sandbox denial) is not proof of death
+}
+
+static NSString *vg_write_phase(id value) {
+    if ([value isKindOfClass:[NSNumber class]]) {
+        return @"copying";   // the older protocol did not distinguish CPU copy from GPU submit
+    }
+    if (![value isKindOfClass:[NSDictionary class]] || ![value[@"started"] isKindOfClass:[NSNumber class]]) {
+        return nil;
+    }
+    return [value[@"phase"] isKindOfClass:[NSString class]] ? value[@"phase"] : nil;
+}
+
+static uint64_t vg_write_started(id value) {
+    return [value isKindOfClass:[NSNumber class]] ? [value unsignedLongLongValue] : [value[@"started"] unsignedLongLongValue];
+}
+
+static BOOL vg_writeback_set(IOSurfaceRef surface, NSString *key, NSDictionary *value) {
+    IOSurfaceSetValue(surface, (__bridge CFStringRef)key, (__bridge CFDictionaryRef)value);
+    return [CFBridgingRelease(IOSurfaceCopyValue(surface, (__bridge CFStringRef)key)) isEqual:value];
+}
 
 NSString *vg_writeback_begin(IOSurfaceRef surface) {
     static _Atomic uint64_t serial;
-    NSString *key = [NSString stringWithFormat:@"%@%d.%llu", kVgWriting, getpid(),
-                              (unsigned long long)atomic_fetch_add(&serial, 1)];
-    NSNumber *started = @(vg_now());
-    IOSurfaceSetValue(surface, (__bridge CFStringRef)key, (__bridge CFNumberRef)started);
-    id published = CFBridgingRelease(IOSurfaceCopyValue(surface, (__bridge CFStringRef)key));
-    if (![published isEqual:started]) {
+    uint64_t started = vg_now();
+    NSString *key = [NSString stringWithFormat:@"%@%d.%llu.%llu", kVgWriting, getpid(),
+                              (unsigned long long)started, (unsigned long long)atomic_fetch_add(&serial, 1)];
+    if (!vg_writeback_set(surface, key, @{@"started": @(started), @"phase": @"pending"})) {
         IOSurfaceRemoveValue(surface, (__bridge CFStringRef)key);
         return nil;
     }
     return key;
 }
 
-void vg_writeback_end(IOSurfaceRef surface, NSString *key, BOOL invalid) {
-    // A cancelled submit never touched the pixels. A failed unlock can leave an unreadable new seed.
-    if (invalid) {
-        NSNumber *seed = @(IOSurfaceGetSeed(surface));
-        IOSurfaceSetValue(surface, (__bridge CFStringRef)kVgInvalidSeed, (__bridge CFNumberRef)seed);
-        id invalidSeed = CFBridgingRelease(IOSurfaceCopyValue(surface, (__bridge CFStringRef)kVgInvalidSeed));
-        if (![invalidSeed isEqual:seed]) {
-            return;   // leave the publication in place rather than advertise a failed copy
+// With gVgSurfaceSync held, immediately before the write lock. A complete
+// overwrite can supersede only failed or dead copies known before it starts.
+// An overlapping live writer's key must remain if that writer later dies.
+NSArray<NSString *> *vg_writeback_prepare(IOSurfaceRef surface, NSString *key, BOOL whole) {
+    id current = CFBridgingRelease(IOSurfaceCopyValue(surface, (__bridge CFStringRef)key));
+    if (![vg_write_phase(current) isEqual:@"pending"]) {
+        return nil;
+    }
+    NSDictionary *copying = @{@"started": @(vg_write_started(current)), @"phase": @"copying"};
+    if (!whole) {
+        return vg_writeback_set(surface, key, copying) ? @[] : nil;
+    }
+    IOSurfaceSetValue(surface, (__bridge CFStringRef)key, (__bridge CFDictionaryRef)copying);
+    NSDictionary *values = CFBridgingRelease(IOSurfaceCopyAllValues(surface));
+    if (![values[key] isEqual:copying]) {
+        return nil;
+    }
+    NSMutableArray<NSString *> *superseded = [NSMutableArray array];
+    for (NSString *other in values) {
+        pid_t writer = vg_writer_pid(other);
+        if (writer <= 0 || [other isEqual:key]) {
+            continue;
+        }
+        NSString *phase = vg_write_phase(values[other]);
+        if (phase && ([phase isEqual:@"failed"] ||
+            (writer == getpid() ? [phase isEqual:@"copying"] : vg_writer_dead(writer)))) {
+            [superseded addObject:other];
         }
     }
-    IOSurfaceRemoveValue(surface, (__bridge CFStringRef)key);
+    return superseded;
+}
+
+void vg_writeback_end(IOSurfaceRef surface, NSString *key, BOOL invalid, NSArray<NSString *> *superseded) {
+    if (invalid) {
+        id current = CFBridgingRelease(IOSurfaceCopyValue(surface, (__bridge CFStringRef)key));
+        if (vg_write_phase(current)) {
+            vg_writeback_set(surface, key, @{@"started": @(vg_write_started(current)), @"phase": @"failed"});
+        }
+        // If marking failed was refused, the copying key still blocks readers.
+    } else {
+        for (NSString *old in superseded) {
+            IOSurfaceRemoveValue(surface, (__bridge CFStringRef)old);
+        }
+        IOSurfaceRemoveValue(surface, (__bridge CFStringRef)key);
+    }
     notify_post(kVgWriteBackNotification);
 }
 
-BOOL vg_writeback_ready(IOSurfaceRef surface, uint32_t seed, uint64_t deadline) {
+BOOL vg_writeback_ready(IOSurfaceRef surface, uint64_t deadline) {
     BOOL subscribed = NO;
     for (;;) {
         uint32_t expected = atomic_load_explicit(&gWakeSequence, memory_order_acquire);
         NSDictionary *values = CFBridgingRelease(IOSurfaceCopyAllValues(surface));
-        if ([values[kVgInvalidSeed] isEqual:@(seed)]) {
-            return NO;
-        }
-        NSString *pending = nil;
-        pid_t writer = 0;
+        BOOL invalid = NO, waiting = NO, removed = NO;
+        uint64_t now = vg_now();
         for (NSString *key in values) {
-            if ([key isKindOfClass:[NSString class]] && [key hasPrefix:kVgWriting]) {
-                writer = [key substringFromIndex:kVgWriting.length].intValue;
-                if (writer > 0 && writer != getpid() && [values[key] isKindOfClass:[NSNumber class]]) {
-                    pending = key;
-                    break;
+            pid_t writer = vg_writer_pid(key);
+            NSString *phase = writer > 0 ? vg_write_phase(values[key]) : nil;
+            if (!phase || (writer == getpid() && [phase isEqual:@"pending"])) {
+                continue;   // our GPU submissions are ordered locally
+            }
+            if ([phase isEqual:@"failed"]) {
+                invalid = YES;
+                continue;
+            }
+            if (!deadline) {
+                return NO;   // called under gVgSurfaceSync: never wait here
+            }
+            uint64_t started = vg_write_started(values[key]);
+            if (now >= deadline || (now >= started && now - started >= 1000000000ull)) {
+                if ([phase isEqual:@"pending"] && vg_writer_dead(writer)) {
+                    id current = CFBridgingRelease(IOSurfaceCopyValue(surface, (__bridge CFStringRef)key));
+                    if ([current isEqual:values[key]]) {
+                        vg_writeback_end(surface, key, NO, nil);
+                        removed = YES;
+                    }
                 }
+                invalid = YES;   // a dead copying writer can leave partial rows at the current seed
+            } else {
+                waiting = YES;
             }
         }
-        if (!pending || !deadline) {
-            return !pending;
+        if (removed) {
+            continue;
         }
-        // Limit both the whole pull and repeated waits for one abandoned write. A slow writer's
-        // eventual unlock removes its key, so the next pull can still accept the frame.
-        uint64_t now = vg_now(), started = [values[pending] unsignedLongLongValue];
-        if (now >= deadline || (now >= started && now - started >= 1000000000ull)) {
-            if (kill(writer, 0) < 0 && errno == ESRCH) {
-                // It could have finished and exited after our snapshot.
-                id current = CFBridgingRelease(IOSurfaceCopyValue(surface, (__bridge CFStringRef)pending));
-                if ([current isEqual:values[pending]]) {
-                    vg_writeback_end(surface, pending, YES);
-                }
-            }
-            return NO;
+        if (!waiting || now >= deadline) {
+            return !invalid && !waiting;
         }
         if (!subscribed) {
             static dispatch_once_t once;
@@ -514,7 +579,6 @@ BOOL vg_writeback_ready(IOSurfaceRef surface, uint32_t seed, uint64_t deadline) 
             subscribed = YES;
             continue;   // recheck after registration, before waiting
         }
-        // Sandboxed writers need not be able to post. Recheck the predicate even without a wake.
         if (!vg_wait_for_wake(expected, MIN(deadline - now, 100000000ull))) {
             return NO;
         }

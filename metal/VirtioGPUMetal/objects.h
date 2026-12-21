@@ -118,8 +118,10 @@ BOOL vg_lockwait_begin(VGMTLTexture *t);
 void vg_lockwait_end(VGMTLTexture *t, BOOL written);
 // Metal pulls wait for foreign writes only. A zero deadline tests readiness without waiting.
 NSString *vg_writeback_begin(IOSurfaceRef surface);
-void vg_writeback_end(IOSurfaceRef surface, NSString *key, BOOL invalid);
-BOOL vg_writeback_ready(IOSurfaceRef surface, uint32_t seed, uint64_t deadline);
+BOOL vg_surface_full_write(VGMTLTexture *t, NSUInteger x, NSUInteger y, NSUInteger width, NSUInteger height);
+NSArray<NSString *> *vg_writeback_prepare(IOSurfaceRef surface, NSString *key, BOOL whole);
+void vg_writeback_end(IOSurfaceRef surface, NSString *key, BOOL invalid, NSArray<NSString *> *superseded);
+BOOL vg_writeback_ready(IOSurfaceRef surface, uint64_t deadline);
 // Records that `cmd` writes texture `t`: a surface texture is copied back to its IOSurface when `cmd` completes.
 void vg_cmd_wrote(id cmd, VGMTLTexture *t);
 void vg_cmd_wrote_rect(id cmd, VGMTLTexture *t, int32_t x0, int32_t y0, int32_t x1, int32_t y1);

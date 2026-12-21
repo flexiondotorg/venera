@@ -1907,6 +1907,14 @@ static void vg_surface_debug(VGMTLTexture *t, const uint8_t *p) {
             // of a newer frame already drawn into the image -- WindowServer's screen surfaces went back a frame or
             // two under a fast drag, and the parts it didn't redraw stayed old: pieces of windows left behind.
             os_unfair_lock_lock(&gVgSurfaceSync);   // until the seed our unlock makes is recorded (round 21)
+            BOOL whole = vg_surface_full_write(t, dr[0], dr[1], dr[2] - dr[0], dr[3] - dr[1]);
+            NSArray<NSString *> *superseded = vg_writeback_prepare(t->_surface, write->publication, whole);
+            if (!superseded) {
+                os_unfair_lock_unlock(&gVgSurfaceSync);
+                [self fail:@"could not prepare IOSurface write"];
+                status = MTLCommandBufferStatusError;
+                continue;
+            }
             const uint32_t seedBefore = IOSurfaceGetSeed(t->_surface);
             // AvoidSync: this write-back is the pending GPU write that a waiting reader's lock waits for
             // (VGMTLLockWait.m)
@@ -1939,7 +1947,7 @@ static void vg_surface_debug(VGMTLTexture *t, const uint8_t *p) {
             uint32_t seed = 0;
             kern_return_t unlocked = IOSurfaceUnlock(t->_surface, kIOSurfaceLockAvoidSync, &seed);
             if (unlocked != KERN_SUCCESS) {
-                vg_writeback_end(t->_surface, write->publication, YES);
+                vg_writeback_end(t->_surface, write->publication, YES, nil);
                 write->publication = nil;
                 os_unfair_lock_unlock(&gVgSurfaceSync);
                 [self fail:[NSString stringWithFormat:@"IOSurfaceUnlock %d", unlocked]];
@@ -1959,7 +1967,7 @@ static void vg_surface_debug(VGMTLTexture *t, const uint8_t *p) {
             os_unfair_lock_unlock(&gVgSurfaceSync);
             vg_surface_wrote_back(t, seed);   // and none for a process sharing this image (5d)
             write->copied = YES;
-            vg_writeback_end(t->_surface, write->publication, NO);
+            vg_writeback_end(t->_surface, write->publication, NO, superseded);
             write->publication = nil;
             vg_streamsum_stamp(t, seed);
             vg_surface_debug(t, from);
@@ -1970,7 +1978,7 @@ static void vg_surface_debug(VGMTLTexture *t, const uint8_t *p) {
     for (VGMTLTexture *t in _writeBacks) {
         VGWriteBack *write = [_writeBacks objectForKey:t];
         if (write->publication) {   // cancelled before touching the surface
-            vg_writeback_end(t->_surface, write->publication, NO);
+            vg_writeback_end(t->_surface, write->publication, NO, nil);
         }
         if (write->stream) {
             vg_lockwait_end(t, write->copied);

@@ -900,6 +900,13 @@ BOOL vg_one_shot(void (^record)(VkCommandBuffer cb)) {
 
 os_unfair_lock gVgSurfaceSync = OS_UNFAIR_LOCK_INIT;
 
+BOOL vg_surface_full_write(VGMTLTexture *t, NSUInteger x, NSUInteger y, NSUInteger width, NSUInteger height) {
+    IOSurfaceRef surface = t->_surface;
+    return !x && !y && !t->_plane && IOSurfaceGetPlaneCount(surface) <= 1 &&
+        height == IOSurfaceGetHeightOfPlane(surface, 0) &&
+        width * vg_bytes_per_pixel(t->_pixelFormat) == IOSurfaceGetWidthOfPlane(surface, 0) * IOSurfaceGetBytesPerElementOfPlane(surface, 0);
+}
+
 @implementation VGMTLTexture
 @synthesize label = _label;
 - (kern_return_t)setOwnerWithIdentity:(task_id_token_t)identity { return KERN_SUCCESS; }   // memory accounting (5d)
@@ -1055,9 +1062,12 @@ os_unfair_lock gVgSurfaceSync = OS_UNFAIR_LOCK_INIT;
             return;
         }
         os_unfair_lock_lock(&gVgSurfaceSync);
-        if (IOSurfaceLock(_surface, 0, NULL) != KERN_SUCCESS) {
+        BOOL whole = vg_surface_full_write(self, region.origin.x, region.origin.y, region.size.width, region.size.height);
+        NSArray<NSString *> *superseded = vg_writeback_prepare(_surface, publication, whole);
+        if (!superseded || IOSurfaceLock(_surface, 0, NULL) != KERN_SUCCESS) {
             os_unfair_lock_unlock(&gVgSurfaceSync);
-            vg_writeback_end(_surface, publication, NO);
+            vg_writeback_end(_surface, publication, NO, nil);
+            vglog("replaceRegion: could not prepare IOSurface write");
             return;
         }
         uint8_t *base = IOSurfaceGetBaseAddressOfPlane(_surface, _plane);
@@ -1066,7 +1076,7 @@ os_unfair_lock gVgSurfaceSync = OS_UNFAIR_LOCK_INIT;
                    region.size.width * px);
         }
         kern_return_t unlocked = IOSurfaceUnlock(_surface, 0, NULL);
-        vg_writeback_end(_surface, publication, unlocked != KERN_SUCCESS);
+        vg_writeback_end(_surface, publication, unlocked != KERN_SUCCESS, superseded);
         os_unfair_lock_unlock(&gVgSurfaceSync);
         if (unlocked == KERN_SUCCESS) {
             vg_surface_pull(self);
@@ -1642,7 +1652,7 @@ BOOL vg_surface_pull(VGMTLTexture *t) {
     uint64_t deadline = vg_now() + 1000000000ull;
     do {
         uint32_t seed = IOSurfaceGetSeed(t->_surface);
-        if (!vg_writeback_ready(t->_surface, seed, deadline)) {
+        if (!vg_writeback_ready(t->_surface, deadline)) {
             vglog("surface %u: publication not ready for seed %u", IOSurfaceGetID(t->_surface), seed);
             return NO;
         }
@@ -1792,7 +1802,7 @@ static kern_return_t vg_surface_pull_locked(VGMTLTexture *t, uint32_t seed) {
         vg_staging_put(&up);
         return KERN_FAILURE;
     }
-    if (lockedSeed != seed || IOSurfaceGetSeed(t->_surface) != seed || !vg_writeback_ready(t->_surface, seed, 0)) {
+    if (lockedSeed != seed || IOSurfaceGetSeed(t->_surface) != seed || !vg_writeback_ready(t->_surface, 0)) {
         vg_staging_put(&up);
         return kIOReturnNotReady;
     }
