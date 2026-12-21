@@ -1,0 +1,86 @@
+Venera's change to NullMoth's metal2vulkan translator (LGPL-3.0-or-later, packaging/UPSTREAM's TRANSLATOR_COMMIT):
+render the same substitutions once per function instead of rebuilding the token map for every block.
+Catalina's HEIF shader spent most of its cold translation in static initialiser folding.
+
+--- a/translator/translator/src/native/tir/substitute.rs
++++ b/translator/translator/src/native/tir/substitute.rs
+@@ -308,14 +308,15 @@
+ }
+
+ impl TirBlock {
+-    fn substitute_values_impl(&mut self, substitutions: &Substitutions, include_phis: bool) {
+-        if substitutions.is_empty() {
+-            return;
+-        }
+-        let tokens = token_map(substitutions);
++    fn substitute_values_impl(
++        &mut self,
++        substitutions: &Substitutions,
++        tokens: &HashMap<String, String>,
++        include_phis: bool,
++    ) {
+         for inst in &mut self.insts {
+             if include_phis || !inst.is_phi() {
+-                substitute_inst(inst, substitutions, &tokens);
++                substitute_inst(inst, substitutions, tokens);
+             }
+         }
+         match &mut self.terminator {
+@@ -345,11 +346,29 @@
+     }
+
+     pub(in crate::native) fn substitute_values(&mut self, substitutions: &Substitutions) {
+-        self.substitute_values_impl(substitutions, true);
++        Self::substitute_values_in_blocks(std::iter::once(self), substitutions);
++    }
++
++    pub(in crate::native) fn substitute_values_in_blocks<'a>(
++        blocks: impl IntoIterator<Item = &'a mut TirBlock>,
++        substitutions: &Substitutions,
++    ) {
++        if substitutions.is_empty() {
++            return;
++        }
++        // Every block uses the same immutable substitutions.
++        let tokens = token_map(substitutions);
++        for block in blocks {
++            block.substitute_values_impl(substitutions, &tokens, true);
++        }
+     }
+
+     pub(in crate::native) fn substitute_non_phi_values(&mut self, substitutions: &Substitutions) {
+-        self.substitute_values_impl(substitutions, false);
++        if substitutions.is_empty() {
++            return;
++        }
++        let tokens = token_map(substitutions);
++        self.substitute_values_impl(substitutions, &tokens, false);
+     }
+ }
+
+--- a/translator/translator/src/native/ir/static_init.rs
++++ b/translator/translator/src/native/ir/static_init.rs
+@@ -1,6 +1,6 @@
+ use super::*;
+ use crate::native::cfg::BodyBlock;
+-use crate::native::tir::{RetEmit, TirTerminator};
++use crate::native::tir::{RetEmit, TirBlock, TirTerminator};
+
+ fn resolved_value(value: &TypedValue, substitutions: &HashMap<String, TypedValue>) -> TypedValue {
+     let mut value = value.clone();
+@@ -314,8 +314,14 @@
+                         .as_ref()
+                         .is_none_or(|result| !substitutions.contains_key(result))
+                 });
+-                typed.substitute_values(&substitutions);
+             }
++            TirBlock::substitute_values_in_blocks(
++                function
++                    .blocks
++                    .iter_mut()
++                    .filter_map(|block| block.typed_mut()),
++                &substitutions,
++            );
+             prune_constant_cfg_edges(&mut function.blocks);
+         }
+     }
