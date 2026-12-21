@@ -1059,7 +1059,8 @@ static BOOL vg_passlog(void) {
             _drawn[2] = MAX(_drawn[2], x1), _drawn[3] = MAX(_drawn[3], y1);
         }
     }
-    if (vg_passlog()) {
+    BOOL detailed = vg_passlog();
+    if (_pso && (detailed || vg_synclog())) {
         if (!_dbgPipes) {
             _dbgPipes = [NSMutableOrderedSet orderedSet];
         }
@@ -1075,10 +1076,10 @@ static BOOL vg_passlog(void) {
         }
         [_dbgSeq appendFormat:@" d%lu/wm%x<%d,%d %ux%u>", (unsigned long)pi, wm, _scissor.offset.x, _scissor.offset.y,
                                _scissor.extent.width, _scissor.extent.height];
-        if (!_dbgUniforms) {
+        if (detailed && !_dbgUniforms) {
             _dbgUniforms = [NSMutableArray array];
         }
-        if (_dbgUniforms.count < 16) {
+        if (detailed && _dbgUniforms.count < 16) {
             if (_vt.buf[0]) {
                 [_dbgUniforms addObject:@[ _pso->_name ?: @"", @"v", @((uint64_t)_vt.buf[0]), @(_vt.off[0]) ]];
             }
@@ -1091,8 +1092,15 @@ static BOOL vg_passlog(void) {
         }
         for (int k = 0; k < _pso->_nfb; k++) {
             uint32_t b = _pso->_fb[k].binding;
-            if (_pso->_fb[k].type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && b >= 32 && b < 160) {
+            if (_pso->_fb[k].type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && b >= 32 && b < 32 + kVGMaxTextureSlots) {
                 VGMTLTexture *tx = _ft.tex[b - 32];
+                if (!detailed) {
+                    if (!tx) continue;
+                    VGMTLTexture *src = tx->_parent ?: tx;
+                    [_dbgSeq appendFormat:@" t%u=%p/s%u", b - 32, src,
+                                          src->_surface ? IOSurfaceGetID(src->_surface) : 0];
+                    continue;
+                }
                 [_dbgSeq appendFormat:@"[t%u=%p %lux%lu]", b - 32, tx, tx ? (unsigned long)tx->_width : 0,
                                       tx ? (unsigned long)tx->_height : 0];
             }
@@ -2262,6 +2270,13 @@ static int vg_dbg_next_read(void) { return gDbgReads + 1; }
             vglog("passlog %d: cb %p%s; %u draws (%u refused, %u barriers):%s: %s", n, _owner, a.UTF8String, _dbgDraws,
                   _dbgRefused, _dbgSplits, _dbgSeq.UTF8String, [[_dbgPipes.array componentsJoinedByString:@","] UTF8String]);
         }
+    } else if (_open && _colorTex[0] && vg_synclog()) {
+        VGMTLTexture *dst = _colorTex[0]->_parent ?: _colorTex[0];
+        vglog("synclog pass cb %p dst %p/s%u %ux%u load%u draws%u refused%u clip %d,%d-%d,%d %s:%s",
+              _owner, dst, dst->_surface ? IOSurfaceGetID(dst->_surface) : 0, _area.extent.width, _area.extent.height,
+              (unsigned)_colorInfo[0].loadOp, _dbgDraws, _dbgRefused, _drawn[0], _drawn[1], _drawn[2], _drawn[3],
+              [_dbgPipes.array componentsJoinedByString:@","].UTF8String ?: "-",
+              _dbgSeq.UTF8String ?: "-");
     }
     if (_open) {
         gVk.vkCmdEndRendering(_owner->_cb);
