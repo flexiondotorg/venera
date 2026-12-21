@@ -2,7 +2,9 @@
 #define _POSIX_C_SOURCE 200809L
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan_core.h>
+#include <cpuid.h>
 #include <dlfcn.h>
+#include <emmintrin.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -60,6 +62,65 @@ static int exercise(void *map, const uint32_t *source, uint32_t *readback, size_
     return bad_zero || bad_pattern;
 }
 
+// Regular unaligned SSE2 loads and stores, no streaming stores, cache
+// instructions, or reads beyond the requested range.
+static __attribute__((noinline)) void *copy_sse2(void *dst, const void *src, size_t size) {
+    unsigned char *d = dst;
+    const unsigned char *s = src;
+    while (size >= 64) {
+        __m128i a = _mm_loadu_si128((const __m128i *)(s));
+        __m128i b = _mm_loadu_si128((const __m128i *)(s + 16));
+        __m128i c = _mm_loadu_si128((const __m128i *)(s + 32));
+        __m128i e = _mm_loadu_si128((const __m128i *)(s + 48));
+        _mm_storeu_si128((__m128i *)(d), a);
+        _mm_storeu_si128((__m128i *)(d + 16), b);
+        _mm_storeu_si128((__m128i *)(d + 32), c);
+        _mm_storeu_si128((__m128i *)(d + 48), e);
+        d += 64;
+        s += 64;
+        size -= 64;
+    }
+    while (size >= 16) {
+        _mm_storeu_si128((__m128i *)d, _mm_loadu_si128((const __m128i *)s));
+        d += 16;
+        s += 16;
+        size -= 16;
+    }
+    while (size) {
+        *d++ = *s++;
+        size--;
+    }
+    return dst;
+}
+
+static int exercise_copy(void *map, const uint32_t *source, uint32_t *readback, size_t size, unsigned pass) {
+    void *(*copy)(void *, const void *, size_t) = pass ? copy_sse2 : memcpy;
+    printf("method=%s map=%p bytes=%zu\n", pass ? "sse2" : "libc", map, size);
+    memset(readback, 0xff, size);
+
+    // First full write to the fresh allocation, then read the known bytes.
+    // Keep verification and ordinary RAM preparation outside the timers.
+    puts("begin=write_pattern");
+    uint64_t start = now_ns();
+    copy(map, source, size);
+    report("write_pattern", size, start);
+    puts("begin=read_pattern");
+    start = now_ns();
+    copy(readback, map, size);
+    report("read_pattern", size, start);
+
+    size_t words = size / sizeof(*readback), bad = 0;
+    uint64_t expected = UINT64_C(14695981039346656037), actual = expected;
+    for (size_t i = 0; i < words; i++) {
+        bad += source[i] != readback[i];
+        expected = (expected ^ source[i]) * UINT64_C(1099511628211);
+        actual = (actual ^ readback[i]) * UINT64_C(1099511628211);
+    }
+    printf("check words=%zu bad_words=%zu source_hash=%016" PRIx64 " readback_hash=%016" PRIx64 " %s\n",
+           words, bad, expected, actual, bad ? "FAIL" : "PASS");
+    return bad != 0;
+}
+
 static long number(const char *s, long min, long max) {
     char *end;
     long n = strtol(s, &end, 10);
@@ -67,11 +128,18 @@ static long number(const char *s, long min, long max) {
 }
 
 int main(int argc, char **argv) {
+    int compare = argc > 1 && !strcmp(argv[argc - 1], "--compare");
+    argc -= compare;
     long mib = argc > 2 ? number(argv[2], 1, 64) : 64;
     long selected = argc > 3 && strcmp(argv[3], "all") ? number(argv[3], 0, VK_MAX_MEMORY_TYPES - 1) : -1;
     if (argc < 2 || argc > 4 || mib < 0 || (argc > 3 && strcmp(argv[3], "all") && selected < 0)) {
-        fprintf(stderr, "usage: %s libvulkan_virtio.dylib [MiB 1-64 [all|type-index]]\n", argv[0]);
+        fprintf(stderr, "usage: %s libvulkan_virtio.dylib [MiB 1-64 [all|type-index]] [--compare]\n", argv[0]);
         return 2;
+    }
+    unsigned eax, ebx, ecx, edx;
+    if (compare && (!__get_cpuid(1, &eax, &ebx, &ecx, &edx) || !(edx & bit_SSE2))) {
+        fprintf(stderr, "SSE2 unavailable\n");
+        return 1;
     }
     setvbuf(stdout, NULL, _IOLBF, 0);
     const size_t size = (size_t)mib << 20;
@@ -87,8 +155,17 @@ int main(int argc, char **argv) {
     // Pre-touch the copy destination so first faults do not inflate read times.
     memset(readback, 0xff, size);
     printf("pid=%ld memory=ordinary_RAM bytes=%zu\n", (long)getpid(), size);
-    int failed = exercise(ram, source, readback, size);
+    int failed = compare ? exercise_copy(ram, source, readback, size, 0) : exercise(ram, source, readback, size);
     free(ram);
+    if (compare) {
+        ram = malloc(size);
+        if (!ram) {
+            fprintf(stderr, "CPU allocation failed\n");
+            return 1;
+        }
+        failed |= exercise_copy(ram, source, readback, size, 1);
+        free(ram);
+    }
 
     void *lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!lib) {
@@ -214,62 +291,70 @@ int main(int argc, char **argv) {
         VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT | VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD |
         VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD;
     unsigned tested = 0;
-    for (uint32_t type = 0; type < mp.memoryTypeCount; type++) {
-        if (selected >= 0 && type != (uint32_t)selected) {
-            continue;
+    uint32_t tested_types[2] = {0, 0};
+    for (unsigned pass = 0; pass < (compare ? 2u : 1u); pass++) {
+        if (compare) {
+            printf("comparison_pass=%s\n", pass ? "sse2" : "libc");
         }
-        VkMemoryPropertyFlags flags = mp.memoryTypes[type].propertyFlags;
-        if ((flags & required) != required || (flags & excluded)) {
-            printf("skip type=%u flags=0x%x reason=unsupported_properties\n", type, flags);
-            continue;
-        }
-        VkBuffer buf;
-        result = vkCreateBuffer(dev, &bci, NULL, &buf);
-        if (result != VK_SUCCESS) {
-            printf("vkCreateBuffer: %d\n", result);
-            failed = 1;
-            break;
-        }
-        VkMemoryRequirements req;
-        vkGetBufferMemoryRequirements(dev, buf, &req);
-        uint32_t heap = mp.memoryTypes[type].heapIndex;
-        if (!(req.memoryTypeBits & (1u << type)) || req.size > mp.memoryHeaps[heap].size) {
-            printf("skip type=%u reason=buffer_requirements mask=0x%x\n", type, req.memoryTypeBits);
+        for (uint32_t type = 0; type < mp.memoryTypeCount; type++) {
+            if (selected >= 0 && type != (uint32_t)selected) {
+                continue;
+            }
+            VkMemoryPropertyFlags flags = mp.memoryTypes[type].propertyFlags;
+            if ((flags & required) != required || (flags & excluded)) {
+                printf("skip type=%u flags=0x%x reason=unsupported_properties\n", type, flags);
+                continue;
+            }
+            VkBuffer buf;
+            result = vkCreateBuffer(dev, &bci, NULL, &buf);
+            if (result != VK_SUCCESS) {
+                printf("vkCreateBuffer: %d\n", result);
+                failed = 1;
+                break;
+            }
+            VkMemoryRequirements req;
+            vkGetBufferMemoryRequirements(dev, buf, &req);
+            uint32_t heap = mp.memoryTypes[type].heapIndex;
+            if (!(req.memoryTypeBits & (1u << type)) || req.size > mp.memoryHeaps[heap].size) {
+                printf("skip type=%u reason=buffer_requirements mask=0x%x\n", type, req.memoryTypeBits);
+                vkDestroyBuffer(dev, buf, NULL);
+                continue;
+            }
+            VkMemoryAllocateFlagsInfo fi = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+                                            .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+            VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                        .pNext = bda ? &fi : NULL, .allocationSize = req.size, .memoryTypeIndex = type};
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            void *map = NULL;
+            printf("memory=Venus type=%u flags=0x%x heap=%u mask=0x%x allocation=%" PRIu64 "\n",
+                   type, flags, heap, req.memoryTypeBits, (uint64_t)req.size);
+            uint64_t start = now_ns();
+            result = vkAllocateMemory(dev, &mai, NULL, &mem);
+            printf("allocate_result=%d ns=%" PRIu64 "\n", result, now_ns() - start);
+            int allocated = result == VK_SUCCESS;
+            if (allocated) {
+                result = vkBindBufferMemory(dev, buf, mem, 0);
+                printf("bind_result=%d\n", result);
+            }
+            if (result == VK_SUCCESS) {
+                start = now_ns();
+                result = vkMapMemory(dev, mem, 0, VK_WHOLE_SIZE, 0, &map);
+                printf("map_result=%d ns=%" PRIu64 "\n", result, now_ns() - start);
+            }
+            if (result == VK_SUCCESS && map) {
+                printf("resource_id=%u\n", resource_id(dev, mem));
+                failed |= compare ? exercise_copy(map, source, readback, size, pass)
+                                  : exercise(map, source, readback, size);
+                tested++;
+                tested_types[pass] |= 1u << type;
+                vkUnmapMemory(dev, mem);
+            } else {
+                failed = 1;
+            }
             vkDestroyBuffer(dev, buf, NULL);
-            continue;
-        }
-        VkMemoryAllocateFlagsInfo fi = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
-                                        .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
-        VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-                                    .pNext = bda ? &fi : NULL, .allocationSize = req.size, .memoryTypeIndex = type};
-        VkDeviceMemory mem = VK_NULL_HANDLE;
-        void *map = NULL;
-        printf("memory=Venus type=%u flags=0x%x heap=%u mask=0x%x allocation=%" PRIu64 "\n",
-               type, flags, heap, req.memoryTypeBits, (uint64_t)req.size);
-        uint64_t start = now_ns();
-        result = vkAllocateMemory(dev, &mai, NULL, &mem);
-        printf("allocate_result=%d ns=%" PRIu64 "\n", result, now_ns() - start);
-        int allocated = result == VK_SUCCESS;
-        if (allocated) {
-            result = vkBindBufferMemory(dev, buf, mem, 0);
-            printf("bind_result=%d\n", result);
-        }
-        if (result == VK_SUCCESS) {
-            start = now_ns();
-            result = vkMapMemory(dev, mem, 0, VK_WHOLE_SIZE, 0, &map);
-            printf("map_result=%d ns=%" PRIu64 "\n", result, now_ns() - start);
-        }
-        if (result == VK_SUCCESS && map) {
-            printf("resource_id=%u\n", resource_id(dev, mem));
-            failed |= exercise(map, source, readback, size);
-            tested++;
-            vkUnmapMemory(dev, mem);
-        } else {
-            failed = 1;
-        }
-        vkDestroyBuffer(dev, buf, NULL);
-        if (allocated) {
-            vkFreeMemory(dev, mem, NULL);
+            if (allocated) {
+                vkFreeMemory(dev, mem, NULL);
+            }
         }
     }
     vkDestroyDevice(dev, NULL);
@@ -277,6 +362,11 @@ int main(int argc, char **argv) {
     dlclose(lib);
     free(source);
     free(readback);
-    printf("types_tested=%u %s\n", tested, failed || !tested ? "FAIL" : "PASS");
+    if (compare && tested_types[0] != tested_types[1]) {
+        printf("comparison_type_masks libc=0x%x sse2=0x%x FAIL\n", tested_types[0], tested_types[1]);
+        failed = 1;
+    }
+    printf("%s=%u %s\n", compare ? "mappings_tested" : "types_tested", tested,
+           failed || !tested ? "FAIL" : "PASS");
     return failed || !tested;
 }
