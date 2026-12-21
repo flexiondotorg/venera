@@ -1,0 +1,142 @@
+From: Martin Wimpress <code@wimpress.io>
+Date: Mon, 21 Dec 2026 15:32:05 +0000
+Subject: [PATCH] venus: recheck macOS primary replies before yielding
+
+Avoid a 10 ms Darwin yield for a ready reply with a single bounded
+100 us recheck. Preserve existing completion checks, relaxation and
+watchdog behaviour. Report recheck time with the existing performance
+mode.
+
+Refs: WW-1045
+---
+diff --git a/src/virtio/vulkan/vn_ring.c b/src/virtio/vulkan/vn_ring.c
+--- a/src/virtio/vulkan/vn_ring.c
++++ b/src/virtio/vulkan/vn_ring.c
+@@ -6,6 +6,8 @@
+ #include "vn_ring.h"
+
+ #include <sys/resource.h>
++
++#include "util/detect_arch.h"
+
+ #include "venus-protocol/vn_protocol_driver_transport.h"
+
+@@ -194,7 +196,7 @@
+ }
+
+ static void
+-vn_ring_wait_seqno(struct vn_ring *ring, uint32_t seqno)
++vn_ring_wait_seqno(struct vn_ring *ring, uint32_t seqno, UNUSED bool reply)
+ {
+    /* A renderer wait incurs several hops and the renderer might poll
+     * repeatedly anyway.  Let's just poll here.
+@@ -208,6 +210,28 @@
+          vn_relax_fini(&relax_state);
+          return;
+       }
++#if DETECT_OS_APPLE && DETECT_ARCH_X86_64
++      /* Darwin's sched_yield may delay a short reply by a scheduler tick.
++       * Recheck only before the first yield of a primary-ring reply, then
++       * retain the original relaxation and watchdog path. */
++      if (reply && reason == VN_RELAX_REASON_RING_SEQNO && !relax_state.iter) {
++         const int64_t start = os_time_get_nano();
++         bool ready;
++         do {
++            __builtin_ia32_pause();
++            ready = vn_ring_get_seqno_status(ring, seqno);
++         } while (!ready && os_time_get_nano() - start < 100000);
++         if (relax_state.profile_start_ns) {
++            relax_state.profile_rechecked = true;
++            relax_state.profile_recheck_hit = ready;
++            relax_state.profile_recheck_ns = os_time_get_nano() - start;
++         }
++         if (ready) {
++            vn_relax_fini(&relax_state);
++            return;
++         }
++      }
++#endif
+       vn_relax(&relax_state);
+    } while (true);
+ }
+@@ -218,7 +242,7 @@
+    /* load from tail rather than ring->cur for atomicity */
+    const uint32_t pending_seqno =
+       atomic_load_explicit(ring->shared.tail, memory_order_relaxed);
+-   vn_ring_wait_seqno(ring, pending_seqno);
++   vn_ring_wait_seqno(ring, pending_seqno, false);
+ }
+
+ static bool
+@@ -732,7 +756,7 @@
+          void *reply_ptr = submit->reply_shmem->mmap_ptr + reply_offset;
+          submit->reply =
+             VN_CS_DECODER_INITIALIZER(reply_ptr, submit->reply_size);
+-         vn_ring_wait_seqno(ring, submit->ring_seqno);
++         vn_ring_wait_seqno(ring, submit->ring_seqno, true);
+       } else {
+          vn_renderer_shmem_unref(ring->instance->renderer,
+                                  submit->reply_shmem);
+diff --git a/src/virtio/vulkan/vn_common.h b/src/virtio/vulkan/vn_common.h
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -251,6 +251,9 @@
+    uint64_t profile_requested_us;
+    uint64_t profile_first_sleep_ns;
+    uint32_t profile_sleeps;
++   bool profile_rechecked;
++   bool profile_recheck_hit;
++   uint64_t profile_recheck_ns;
+ };
+
+ /* TLS ring
+diff --git a/src/virtio/vulkan/vn_common.c b/src/virtio/vulkan/vn_common.c
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
+@@ -192,6 +192,7 @@
+ {
+    static uint64_t count, time_ns, sleep_ns, requested_us, sleeps, slow;
+    static uint64_t no_sleep_count, no_sleep_ns;
++   static uint64_t rechecks, recheck_hits, recheck_ns;
+    p_atomic_add(&time_ns, ns);
+    p_atomic_add(&sleep_ns, state->profile_sleep_ns);
+    p_atomic_add(&requested_us, state->profile_requested_us);
+@@ -200,24 +201,34 @@
+       p_atomic_inc(&no_sleep_count);
+       p_atomic_add(&no_sleep_ns, ns);
+    }
++   if (state->profile_rechecked) {
++      p_atomic_inc(&rechecks);
++      if (state->profile_recheck_hit)
++         p_atomic_inc(&recheck_hits);
++      p_atomic_add(&recheck_ns, state->profile_recheck_ns);
++   }
+    const uint64_t n = p_atomic_inc_return(&count);
+    if (ns >= 4000000) {
+       const uint64_t s = p_atomic_inc_return(&slow);
+       if (s <= 64 || s % 128 == 0) {
+          vn_profile_log("venus slow %s wait: %.3f ms, %u yields, %u sleeps, "
+-                        "requested %.3f ms, slept %.3f ms, first sleep %.3f ms",
++                        "requested %.3f ms, slept %.3f ms, first sleep %.3f ms, initial recheck %.3f ms",
+                         state->reason_str, ns / 1e6, state->iter - state->profile_sleeps,
+                         state->profile_sleeps, state->profile_requested_us / 1e3,
+-                        state->profile_sleep_ns / 1e6, state->profile_first_sleep_ns / 1e6);
++                        state->profile_sleep_ns / 1e6, state->profile_first_sleep_ns / 1e6,
++                        state->profile_recheck_ns / 1e6);
+       }
+    }
+    if (n % 1024 == 0) {
+       vn_profile_log("venus seqno waits: %" PRIu64 " count, %" PRIu64 " slow, %.3f ms total, "
+                      "%" PRIu64 " sleeps, requested %.3f ms, slept %.3f ms, "
+-                     "%" PRIu64 " unslept waits, %.3f ms unslept total",
++                     "%" PRIu64 " unslept waits, %.3f ms unslept total, "
++                     "%" PRIu64 " initial rechecks, %" PRIu64 " recheck hits, %.3f ms recheck total",
+                      n, p_atomic_read(&slow), p_atomic_read(&time_ns) / 1e6,
+                      p_atomic_read(&sleeps), p_atomic_read(&requested_us) / 1e3,
+                      p_atomic_read(&sleep_ns) / 1e6,
+-                     p_atomic_read(&no_sleep_count), p_atomic_read(&no_sleep_ns) / 1e6);
++                     p_atomic_read(&no_sleep_count), p_atomic_read(&no_sleep_ns) / 1e6,
++                     p_atomic_read(&rechecks), p_atomic_read(&recheck_hits),
++                     p_atomic_read(&recheck_ns) / 1e6);
+    }
+ }
