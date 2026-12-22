@@ -20,7 +20,15 @@ GUID=7C436110-AB2A-4BBB-A880-FE41995C9F82
 MOUNTED=
 
 say() { printf '%s\n' "$*"; }
-cleanup() { [ -n "$MOUNTED" ] && diskutil unmount "$MOUNTED" >/dev/null 2>&1; MOUNTED=; }
+cleanup() {
+  local disk=${1:-$MOUNTED}
+  [ -n "$disk" ] || return 0
+  if ! diskutil unmount "$disk" >/dev/null 2>&1 && [ $DRY = 1 ]; then
+    printf 'error: cannot unmount %s after dry run\n' "$disk" >&2
+    return 1
+  fi
+  [ "$disk" != "$MOUNTED" ] || MOUNTED=
+}
 die() {
   printf 'error: %s\n' "$*" >&2
   cleanup
@@ -221,7 +229,11 @@ if [ $NO_OC = 0 ]; then
       mp=$(diskutil info "$p" | awk -F': *' '/Mount Point/ {print $2}')
       fresh=
       if [ -z "$mp" ]; then
-        diskutil mount "$p" >/dev/null 2>&1 || continue
+        if [ $DRY = 1 ]; then
+          diskutil mount readOnly "$p"
+        else
+          diskutil mount "$p"
+        fi >/dev/null 2>&1 || continue
         mp=$(diskutil info "$p" | awk -F': *' '/Mount Point/ {print $2}')
         fresh=$p
       fi
@@ -229,7 +241,7 @@ if [ $NO_OC = 0 ]; then
         OC_ROOT=$mp
         MOUNTED=$fresh
       elif [ -n "$fresh" ]; then
-        diskutil unmount "$fresh" >/dev/null 2>&1
+        cleanup "$fresh" || { cleanup; exit 1; }
       fi
     done
     # at startup the disks come a little later: up to two minutes for OpenCore's
@@ -280,7 +292,7 @@ if [ $NO_OC = 0 ]; then
       die "config.plist didn't validate after the edit; restored the backup"
     }
     [ $DRY = 1 ] || say "OpenCore: VirtioGPU.kext$([ $KEEP_VIDEO = 1 ] || echo ", VeneraVideo.kext")$([ $GRAPHICS_ONLY = 0 ] && echo ", VeneraConsole.kext, VeneraBalloon.kext") removed, boot-args \"${NEW# }\" (backup: $BACKUP)"
-    cleanup
+    cleanup || exit 1
   fi
 fi
 
