@@ -528,7 +528,6 @@ static void presentTick(OSObject *, IOTimerEventSource *) {
         absolutetime_to_nanoseconds(mach_absolute_time() - q[0].sinceAbs, &waited);
         const bool park = waited >= 100000000ULL;
         int pick = -1;
-        uint32_t current[6] = {};
         bool invalid = false, superseded = false;
         for (int i = n - 1; i >= 0 && pick < 0; i--) {
             uint32_t now[6] = {};
@@ -547,9 +546,6 @@ static void presentTick(OSObject *, IOTimerEventSource *) {
             } else if (park && !check.supported) {
                 invalid = true;   // an older core cannot wake a parked request
                 pick = i;
-            }
-            if (i == n - 1 || pick == i) {
-                memcpy(current, now, sizeof(current));
             }
         }
         if (pick < 0) {
@@ -615,15 +611,6 @@ static void presentTick(OSObject *, IOTimerEventSource *) {
         }
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(end - flipStart, &ns);
-        static unsigned incidents;
-        if ((park || result != kIOReturnSuccess) && incidents < 16) {
-            uint64_t at = 0, age = 0;
-            absolutetime_to_nanoseconds(flipStart, &at);
-            absolutetime_to_nanoseconds(flipStart - q[pick].sinceAbs, &age);
-            vlog("flipdiag %u at=%llu dt=%llu oldest=%llu age=%llu n=%d invalid=%d s=%u want=%u/%u cur=%u/%u/%u rc=%x",
-                 ++incidents, at, ns, waited, age, n, invalid, t[5], t[0], t[4], current[0], current[4],
-                 current[5], result);
-        }
         if (request.superseded) {
             continue;
         }

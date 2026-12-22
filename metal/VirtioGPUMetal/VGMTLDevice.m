@@ -554,30 +554,7 @@ static char kVGTwinKey;
     vglog("%s: Apple's library (%lu B) -> %s", what, (unsigned long)c.length, mine ? "ours" : "FAILED");
     return mine;
 }
-static void vg_stitch_log(MTLStitchedLibraryDescriptor *d, const char *stage) {
-    vglog("stitchlog %s: %lu graphs, %lu functions", stage, (unsigned long)d.functionGraphs.count,
-          (unsigned long)d.functions.count);
-    unsigned long i = 0;
-    for (MTLFunctionStitchingGraph *g in d.functionGraphs) {
-        vglog("stitchlog %s graph[%lu]=%s", stage, i, g.functionName.UTF8String ?: "<nil>");
-        unsigned long j = 0;
-        for (MTLFunctionStitchingFunctionNode *node in g.nodes) {
-            NSString *name = [node respondsToSelector:@selector(name)] ? node.name : @"<no selector>";
-            vglog("stitchlog %s graph[%lu].node[%lu] %s=%s", stage, i, j++, object_getClassName(node),
-                  name.UTF8String ?: "<nil>");
-        }
-        i++;
-    }
-    i = 0;
-    for (id<MTLFunction> f in d.functions) {
-        vglog("stitchlog %s function[%lu] %s=%s", stage, i++, object_getClassName(f), f.name.UTF8String ?: "<nil>");
-    }
-}
 - (id<MTLLibrary>)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)desc error:(NSError **)error {
-    BOOL trace = vg_debug_flag("stitchlog");
-    if (trace) {
-        vg_stitch_log(desc, "input");
-    }
     NSArray *fns = [self vgAppleFunctions:desc.functions what:"stitching"];
     if (!fns) {
         if (error) {
@@ -587,24 +564,12 @@ static void vg_stitch_log(MTLStitchedLibraryDescriptor *d, const char *stage) {
         return nil;
     }
     MTLStitchedLibraryDescriptor *d = [desc copy];
-    if (trace) {
-        vg_stitch_log(d, "copy");
-    }
     d.functions = fns;
-    if (trace) {
-        vg_stitch_log(d, "twins");
-    }
     struct objc_super sup = {self, class_getSuperclass(object_getClass(self))};
     id apple = ((id(*)(struct objc_super *, SEL, id, NSError **))objc_msgSendSuper)(
         &sup, @selector(newLibraryWithStitchedDescriptor:error:), d, error);
     if (!apple) {
         vglog("stitching: Apple's stitcher failed: %s", error && *error ? (*error).localizedDescription.UTF8String : "?");
-        if (trace) {
-            NSArray<NSString *> *frames = [NSThread callStackSymbols];
-            for (NSUInteger i = 1; i < frames.count && i < 9; i++) {
-                vglog("stitchlog caller: %s", frames[i].UTF8String);
-            }
-        }
     }
     return [self vgBridge:apple what:"stitching" error:error];
 }

@@ -9,26 +9,13 @@
 // KernelDispatch::plan (full groups, then the partial tail of each dimension with its own local size).
 #include <os/lock.h>
 #include <smmintrin.h>
-#include <sys/stat.h>
-#include <time.h>
 extern os_unfair_lock gVgSurfaceSync;   // VGMTLTexture.m: surface sync state (round 21)
 #import "objects.h"
-#import <CommonCrypto/CommonDigest.h>
 #import <mach/mach_time.h>
 #import <objc/runtime.h>
 
 // ---- MTLBuffer ---------------------------------------------------------------------------------------------------
 
-
-static void vg_tint_backing(id buffer, VGMTLCommandBuffer *cmd, const char *op, NSUInteger off, NSUInteger size) {
-    if ([buffer isKindOfClass:[VGMTLBuffer class]] && ((VGMTLBuffer *)buffer)->_tintBacking && vg_tint_record()) {
-        if (cmd) {
-            cmd->_tintBuffer = YES;
-        }
-        vglog("tintbuf %s cb%p vkcb%p buf%p off%lu size%lu", op, cmd, cmd ? cmd->_cb : VK_NULL_HANDLE,
-              buffer, (unsigned long)off, (unsigned long)size);
-    }
-}
 @implementation VGMTLBuffer
 - (instancetype)init {
     if ((self = [super init])) {
@@ -43,18 +30,12 @@ static void vg_tint_backing(id buffer, VGMTLCommandBuffer *cmd, const char *op, 
 @synthesize label = _label;
 - (id<MTLDevice>)device { return _dev; }
 - (void)dealloc {
-    if (_tintBacking && vg_tint_record()) {
-        vglog("tintbuf free buf%p vkbuf%p", self, _b.buffer);
-    }
     vg_staging_put(&_b);   // back to the pool: a command buffer that used it holds it until it is done (5c round 6)
     if (_deallocator) {
         _deallocator(_host, _length);
     }
 }
-- (void *)contents {
-    vg_tint_backing(self, nil, "map", 0, _length);
-    return _host ? _host : _b.map;
-}
+- (void *)contents { return _host ? _host : _b.map; }
 // Textures over the buffer's memory (public, and Core Animation's tiled / linear SPI).
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bpr {
     return vg_new_buffer_texture(self, d, offset, bpr);
@@ -91,9 +72,7 @@ static void vg_tint_backing(id buffer, VGMTLCommandBuffer *cmd, const char *op, 
 - (MTLStorageMode)storageMode { return (MTLStorageMode)((_options >> MTLResourceStorageModeShift) & 0xf); }
 - (MTLCPUCacheMode)cpuCacheMode { return (MTLCPUCacheMode)(_options & 0xf); }
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeTracked; }
-- (void)didModifyRange:(NSRange)range {
-    vg_tint_backing(self, nil, "modified", range.location, range.length);
-}
+- (void)didModifyRange:(NSRange)range { }   // coherent memory
 - (uint64_t)gpuAddress { return 0; }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return vg_purgeable(self, state); }
 - (BOOL)isAliasable { return vg_heap_aliasable(self); }
@@ -503,25 +482,6 @@ VkDescriptorSet vg_write_set(VGMTLCommandBuffer *cmd, VkDescriptorSetLayout dsl,
             VkImageView view = type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && tex->_sampleView
                                    ? vg_la_sample_view(tex) : tex->_view;
             iinfo[i] = (VkDescriptorImageInfo){VK_NULL_HANDLE, view, layout};
-            vg_tint_buffer(tex, cmd, type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? "storage" : "sample",
-                           iinfo[i].imageView, 0);
-            if (type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && slot == 3 && vg_mask_size(tex->_width, tex->_height) &&
-                !strcmp(getprogname(), "WindowServer") && vg_synclog()) {
-                VGMTLTexture *root = tex->_parent ?: tex;
-                vglog("synclog mask bind: cb %p t3 binding %u surface %u tex %p root %p image %p view %p pf%lu vk%d",
-                      cmd, b, root->_surface ? IOSurfaceGetID(root->_surface) : 0, tex, root, tex->_image,
-                      iinfo[i].imageView, (unsigned long)tex->_pixelFormat, tex->_format);
-            }
-            if (type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && !strcmp(getprogname(), "iconservicesagent") && vg_synclog()) {
-                VGMTLTexture *root = tex->_parent ?: tex;
-                if (root->_surface && IOSurfaceGetPixelFormat(root->_surface) == 'LA08') {
-                    MTLTextureSwizzleChannels s = tex->_swz;
-                    vglog("synclog tint sample: cb %p %s b%u s%u tex %p root %p pf%lu usage%lx swz%u,%u,%u,%u view=%s",
-                          cmd, who.UTF8String, b, IOSurfaceGetID(root->_surface), tex, root, (unsigned long)tex->_pixelFormat,
-                          (unsigned long)tex->_usage, (unsigned)s.red, (unsigned)s.green, (unsigned)s.blue, (unsigned)s.alpha,
-                          iinfo[i].imageView == tex->_sampleView && tex->_sampleView ? "LA" : "ordinary");
-                }
-            }
             if (type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
                 [cmd fail:[NSString stringWithFormat:@"%@: combined image-samplers aren't supported yet", who]];
                 return VK_NULL_HANDLE;
@@ -574,7 +534,6 @@ VkDescriptorSet vg_write_set(VGMTLCommandBuffer *cmd, VkDescriptorSetLayout dsl,
 @interface VGComputeVariant : NSObject {
 @public
     VkShaderModule module;
-    char tileSHA[2 * CC_SHA256_DIGEST_LENGTH + 1];
     VkDescriptorSetLayout dsl;
     VkPipelineLayout layout;
     vg_binding bindings[64];
@@ -656,16 +615,6 @@ VkDescriptorSet vg_write_set(VGMTLCommandBuffer *cmd, VkDescriptorSetLayout dsl,
             return nil;
         }
         v = [VGComputeVariant new];
-        if (vg_calltrace() && [_name isEqualToString:@"VTMTSComputeFunction"] && spv.length <= UINT32_MAX) {
-            const char *trace = getenv("VGMTL_TILETRACE");
-            if (trace && !strcmp(trace, "1") && !strcmp(getprogname(), "sips")) {
-                unsigned char digest[CC_SHA256_DIGEST_LENGTH];
-                CC_SHA256(spv.bytes, (CC_LONG)spv.length, digest);
-                for (size_t i = 0; i < sizeof(digest); i++) {
-                    snprintf(v->tileSHA + 2 * i, 3, "%02x", digest[i]);
-                }
-            }
-        }
         v->pipelines = [NSMutableDictionary dictionary];
         v->nbindings = vg_spirv_bindings(spv, 0, v->bindings, 64, error);
         if (v->nbindings < 0) {
@@ -1041,8 +990,6 @@ VkBuffer vg_vkbuffer(id<MTLBuffer> b) {
 @public
     VGMTLComputePipelineState *_pso;
     vg_stage_bindings _t;
-    VkDeviceSize _tileStart;
-    NSUInteger _tileBytes;   // Zero for setBuffer, NSUIntegerMax for a failed upload.
     NSUInteger _len[kVGMaxBufferSlots];   // each bound buffer's length (for a misaligned offset's copy)
     uint32_t _tg[kVGMaxThreadgroupSlots];
 }
@@ -1063,10 +1010,6 @@ VkBuffer vg_vkbuffer(id<MTLBuffer> b) {
     _t.buf[index] = vg_vkbuffer(buffer);
     _t.off[index] = offset;
     _len[index] = buffer.length;
-    if (!index) {
-        _tileStart = offset;
-        _tileBytes = 0;
-    }
     if (buffer) {
         [_owner->_keep addObject:buffer];
     }
@@ -1108,14 +1051,8 @@ VkBuffer vg_vkbuffer(id<MTLBuffer> b) {
     if (index >= kVGMaxBufferSlots) {
         return;
     }
-    if (!index) {
-        _tileBytes = NSUIntegerMax;
-    }
     if (![_owner upload:bytes length:length buffer:&_t.buf[index] offset:&_t.off[index]]) {
         [_owner fail:@"setBytes: no upload memory"];
-    } else if (!index && bytes && length) {
-        _tileStart = _t.off[0];
-        _tileBytes = length;
     }
     _len[index] = (NSUInteger)_t.off[index] + length;
 }
@@ -1144,35 +1081,6 @@ VkBuffer vg_vkbuffer(id<MTLBuffer> b) {
     if (_pso->_noop) {
         return;   // a [[stage_in]] kernel (see its pipeline)
     }
-    const vg_buffer *params = NULL;
-    // Sequoia 24H326: check the source transform used to sample odd columns of a 4:2:2 image.
-    if (vg_calltrace() && _t.buf[0] && [_pso->_name isEqualToString:@"VTMTSComputeFunction"]) {
-        const vg_buffer *b = NULL;
-        for (int i = 0; i < _owner->_narena; i++) {
-            if (_owner->_arena[i].buffer == _t.buf[0]) {
-                b = &_owner->_arena[i];
-                if (_tileBytes && _tileStart <= _len[0] && _tileBytes == _len[0] - _tileStart) {
-                    params = b;
-                }
-            }
-        }
-        for (id obj in _owner->_keep) {
-            if ([obj isKindOfClass:[VGMTLBuffer class]] && ((VGMTLBuffer *)obj)->_b.buffer == _t.buf[0]) {
-                b = &((VGMTLBuffer *)obj)->_b;
-                if (!_tileBytes && !((VGMTLBuffer *)obj)->_host && _len[0] == ((VGMTLBuffer *)obj)->_length) {
-                    params = b;
-                }
-            }
-        }
-        VkDeviceSize offset = _t.off[0];
-        if (b && b->map && offset <= _len[0] && _len[0] <= b->size && _len[0] - offset >= 56) {
-            float m[6];
-            memcpy(m, (const uint8_t *)b->map + offset + 32, sizeof(m));
-            vglog("affine0: %a %a %a %a %a %a", m[0], m[1], m[2], m[3], m[4], m[5]);
-        } else {
-            vglog("affine0: no mapped input");
-        }
-    }
     uint32_t grid[3] = {(uint32_t)threads.width, (uint32_t)threads.height, (uint32_t)threads.depth};
     uint32_t nominal[3] = {(uint32_t)tptg.width, (uint32_t)tptg.height, (uint32_t)tptg.depth};
     if (!grid[0] || !grid[1] || !grid[2]) {
@@ -1193,62 +1101,6 @@ VkBuffer vg_vkbuffer(id<MTLBuffer> b) {
     VkBuffer keepBuf = VK_NULL_HANDLE;
     VkDeviceSize keepOff = 0;
     BOOL moved = _pso->_stageIn && _pso->_stageInSlot < kVGMaxBufferSlots && _pso->_stageInBuffer < kVGMaxBufferSlots;
-    if (v->tileSHA[0] && !moved) {
-        VGMTLTexture *view = _t.tex[2], *root = view;
-        while (root && root->_parent) {
-            root = root->_parent;
-        }
-        VkDeviceSize off = _t.off[0];
-        vglog("tile cb %p sha256=%s tex2=%p %lux%lu root=%p %lux%lu surface=%u off=%llu length=%lu source=%s",
-              _owner, v->tileSHA, view, view ? view->_width : 0, view ? view->_height : 0, root,
-              root ? root->_width : 0, root ? root->_height : 0, root && root->_surface ? IOSurfaceGetID(root->_surface) : 0,
-              (unsigned long long)off, _len[0], !params ? "unknown" : _tileBytes ? "setBytes" : "setBuffer");
-        // Sequoia and Tahoe have the same destination header. Record only its encode-time values.
-        if (view && grid[0] == 128 && grid[1] == 256 && grid[2] == 1 &&
-            nominal[0] == 32 && nominal[1] == 32 && nominal[2] == 1 &&
-            params && params->map && off == _tileStart && off <= _len[0] && _len[0] <= params->size &&
-            (_len[0] - off == 512 || _len[0] - off == 1000)) {
-            uint32_t size[2];
-            int32_t xy[2];
-            memcpy(size, (const uint8_t *)params->map + off, sizeof(size));
-            memcpy(xy, (const uint8_t *)params->map + off + 8, sizeof(xy));
-            vglog("tile cb %p dst=%ux%u offset=%d,%d", _owner, size[0], size[1], xy[0], xy[1]);
-            // Only this Tahoe 422f module has the verified source layout and sampler pairing.
-            if (!_tileBytes && !off && _len[0] == 1000 &&
-                !strcmp(v->tileSHA, "7370706eb4426c9dbb81200f9449e2bd7fda3931697a0b9d9ab31469a511bbd2")) {
-                float f[6] = {0};
-                memcpy(f, (const uint8_t *)params->map + off + 56, 2 * sizeof(float));
-                memcpy(f + 2, (const uint8_t *)params->map + off + 80, 4 * sizeof(float));
-                vglog("tile cb %p b0 txTy=%a,%a sxSy=%a,%a oxOy=%a,%a", _owner, f[0], f[1], f[2], f[3], f[4], f[5]);
-                for (int i = 0; i < 6; i++) {
-                    ((volatile float *)f)[i] = 0;
-                }
-                for (int i = 0; i < v->nbindings; i++) {
-                    vg_binding b = v->bindings[i];
-                    if (b.type != VK_DESCRIPTOR_TYPE_SAMPLER || b.binding != kVGSamplerBase + 1) {
-                        continue;
-                    }
-                    // Match vg_write_set: a fixed sampler takes precedence over the app's slot 1.
-                    VGMTLSamplerState *s = b.fixed ? vg_debug_fixed_sampler(b.fixed) : _t.smp[1];
-                    const char *source = b.fixed ? "fixed" : "app1";
-                    if (!b.fixed && !s) {
-                        vglog("tile cb %p b161=dummy metal=none vkNorm=1 vkMinMagMip=1,1,0 vkUVW=2,2,2", _owner);
-                    } else if (![s isKindOfClass:[VGMTLSamplerState class]] || !s->_tileValid) {
-                        vglog("tile cb %p b161=%s unavailable", _owner, source);
-                    } else {
-                        vglog("tile cb %p b161=%s metalNorm=%u metalMinMagMip=%u,%u,%u metalSTR=%u,%u,%u "
-                              "vkNorm=%u vkMinMagMip=%u,%u,%u vkUVW=%u,%u,%u",
-                              _owner, source, !(b.fixed ? s->_dbgStaticPixel : s->_dbgPixel),
-                              s->_tileMin, s->_tileMag, s->_tileMip, s->_tileS, s->_tileT, s->_tileR,
-                              !s->_dbgPixel, s->_dbgMin, s->_dbgMag, s->_dbgMip, s->_dbgU, s->_dbgV, s->_tileW);
-                    }
-                    break;
-                }
-            }
-        } else {
-            vglog("tile cb %p dst=unavailable", _owner);
-        }
-    }
     if (moved) {
         keepBuf = _t.buf[_pso->_stageInSlot];
         keepOff = _t.off[_pso->_stageInSlot];
@@ -1385,7 +1237,6 @@ VkBuffer vg_vkbuffer(id<MTLBuffer> b) {
     if (size) {
         VkBufferCopy region = {so, doff, size};
         gVk.vkCmdCopyBuffer(_owner->_cb, s, d, 1, &region);
-        vg_tint_backing(dst, _owner, "buffer-copy", doff, size);
         [_owner barrier];
     }
 }
@@ -1402,7 +1253,6 @@ VkBuffer vg_vkbuffer(id<MTLBuffer> b) {
     [_owner->_keep addObject:buffer];
     if (range.length) {
         gVk.vkCmdFillBuffer(_owner->_cb, b, range.location, range.length, value * 0x01010101u);
-        vg_tint_backing(buffer, _owner, "fill", range.location, range.length);
         [_owner barrier];
     }
 }
@@ -1527,7 +1377,6 @@ static BOOL vg_packed_ms4(VGMTLTexture *t, MTLOrigin origin, MTLSize size, NSUIn
                            {(int32_t)so.x, (int32_t)so.y, (int32_t)so.z},
                            {(uint32_t)size.width, (uint32_t)size.height, (uint32_t)MAX(size.depth, 1u)}};
     gVk.vkCmdCopyImageToBuffer(_owner->_cb, s->_image, VK_IMAGE_LAYOUT_GENERAL, d, 1, &r);
-    vg_tint_backing(dst, _owner, "image-copy", doff, 0);   // rows, not a contiguous byte range
     [_owner barrier];
 }
 - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl
@@ -1579,9 +1428,6 @@ static BOOL vg_packed_ms4(VGMTLTexture *t, MTLOrigin origin, MTLSize size, NSUIn
         r.bufferRowLength = (uint32_t)bpr;   // one byte per resolved sample, not the combined format's stride
     }
     gVk.vkCmdCopyBufferToImage(_owner->_cb, s, d->_image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
-    if (!dl) {
-        vg_tint_buffer(d, _owner, "blit-buffer", s, soff);
-    }
     [_owner barrier];
 }
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)soff sourceBytesPerRow:(NSUInteger)bpr
@@ -1604,9 +1450,6 @@ static BOOL vg_packed_ms4(VGMTLTexture *t, MTLOrigin origin, MTLSize size, NSUIn
                      {(int32_t)dorg.x, (int32_t)dorg.y, (int32_t)dorg.z},
                      {(uint32_t)size.width, (uint32_t)size.height, (uint32_t)MAX(size.depth, 1u)}};
     gVk.vkCmdCopyImage(_owner->_cb, s->_image, VK_IMAGE_LAYOUT_GENERAL, d->_image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
-    if (!dl) {
-        vg_tint_buffer(d, _owner, "blit-image", s->_image, 0);
-    }
     [_owner barrier];
 }
 - (void)copyFromTexture:(id<MTLTexture>)src toTexture:(id<MTLTexture>)dst {
@@ -1716,72 +1559,6 @@ static BOOL vg_surface_is_scanout(VGMTLTexture *t) {
     }
 }
 @end
-
-// One fresh root-owned lease, removed before the first login input. Fail closed on sandbox denial.
-static BOOL vg_clock_armed(void) {
-    struct stat flag, console;
-    if (strcmp(getprogname(), "WindowServer") ||
-        lstat("/Library/GPUBundles/VirtioGPUMetal-clockrows", &flag) ||
-        !S_ISREG(flag.st_mode) || flag.st_uid || (flag.st_mode & 022) || flag.st_size ||
-        stat("/dev/console", &console) || !S_ISCHR(console.st_mode) || console.st_uid) {
-        return NO;
-    }
-    time_t age = time(NULL) - flag.st_mtime;
-    uint64_t now = vg_now();
-    if (age < 0 || age >= 75 || (uint64_t)age >= now / 1000000000ull) {
-        return NO;
-    }
-    static uint64_t until;
-    uint64_t deadline = 0;
-    __atomic_compare_exchange_n(&until, &deadline, now + (75 - age) * 1000000000ull, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
-    return now < __atomic_load_n(&until, __ATOMIC_RELAXED);
-}
-
-// Sample both sides of the three observed cuts. No display bytes leave the command buffer.
-static const unsigned vg_clock_y[] = {240, 281, 282, 299, 300, 347, 348, 365};
-enum { VGClockRows = sizeof(vg_clock_y) / sizeof(vg_clock_y[0]), VGClockBytes = 590 * 4 };
-
-static void vg_clock_count(const uint8_t *bgra, unsigned counts[VGClockRows]) {
-    for (unsigned y = 0; y < VGClockRows; y++) {
-        unsigned n = 0;
-        for (unsigned x = 0; x < VGClockBytes; x += 4) {
-            n += bgra[x + 2] > 78 && bgra[x + 1] > 132 && bgra[x] > 174;
-        }
-        counts[y] = n;
-        bgra += VGClockBytes;
-    }
-}
-
-static void vg_clock_probe(VGMTLCommandBuffer *cmd, VkBuffer twin, uint32_t surface, uint32_t frame, uint32_t index) {
-    VGWriteBack *sample = [VGWriteBack new];
-    if (!sample || vg_staging_get(VGClockRows * VGClockBytes, &sample->staging) || !sample->staging.map) {
-        return;
-    }
-    VkBufferCopy rows[VGClockRows];
-    for (unsigned i = 0; i < VGClockRows; i++) {
-        rows[i] = (VkBufferCopy){(vg_clock_y[i] * 2560 + 985) * 4, i * VGClockBytes, VGClockBytes};
-    }
-    // Freeze the submitted twin before a subsequent frame can reuse it. The block retains only its own staging.
-    [cmd barrier];
-    gVk.vkCmdCopyBuffer(cmd->_cb, twin, sample->staging.buffer, VGClockRows, rows);
-    [cmd barrier];
-    uint64_t submitted = cmd->_submitted;
-    [cmd addCompletedHandler:^(id<MTLCommandBuffer> done) {
-        if (done.status != MTLCommandBufferStatusCompleted) {
-            return;
-        }
-        unsigned n[VGClockRows] = {0};
-        BOOL armed = vg_clock_armed();
-        if (armed) {
-            vg_clock_count(sample->staging.map, n);
-        }
-        memset(sample->staging.map, 0, VGClockRows * VGClockBytes);
-        if (armed && vg_clock_armed()) {
-            vglog("clockrows submit=%llu s=%u frame=%u twin=%u rows=%u,%u,%u,%u,%u,%u,%u,%u",
-                  (unsigned long long)submitted, surface, frame, index, n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7]);
-        }
-    }];
-}
 
 // Read complete write-combined cache lines after the Vulkan fence. Keep the
 // streaming loads between fences and finish the stores before IOSurfaceUnlock.
@@ -2141,13 +1918,13 @@ static dispatch_group_t vg_resource_uses(id resource) {
 
 - (void)finishWith:(MTLCommandBufferStatus)status fence:(VkFence)fence profile:(BOOL)profile {
     VGCALL("cb %p completing, status %lu", self, (unsigned long)status);
-    uint64_t dequeued = vg_now(), observed = 0;
+    uint64_t dequeued = vg_now();
     if (_submitted) {
         vg_perf(VG_PERF_CB_QUEUE, 0, dequeued - _submitted);
     }
     if (fence) {
         VkResult waited = vg_wait_for_fence(fence, profile);
-        observed = vg_now();
+        uint64_t observed = vg_now();
         vg_perf(VG_PERF_CB_WAIT, 0, observed - dequeued);
         gVk.vkDestroyFence(gVk.device, fence, NULL);
         if (_cb && waited == VK_SUCCESS) {
@@ -2164,26 +1941,10 @@ static dispatch_group_t vg_resource_uses(id resource) {
         }
         _snapNumber = 0;
     }
-    uint64_t markStart = _twinFrames ? vg_now() : 0;
     if (_twinFrames && status == MTLCommandBufferStatusCompleted) {   // the kext may flip to these frames
         const uint32_t *pair = _twinFrames.bytes;
         for (NSUInteger i = 0; i < _twinFrames.length / (2 * sizeof(uint32_t)); i++) {
             vg_twin_mark(pair[2 * i], pair[2 * i + 1], YES, NULL);
-        }
-    }
-    if (_twinFrames) {
-        uint64_t markEnd = vg_now();
-        if (status != MTLCommandBufferStatusCompleted || markEnd - _submitted >= 50000000ULL) {
-            static unsigned incidents;
-            const uint32_t *pair = _twinFrames.bytes;
-            for (NSUInteger i = 0; i < _twinFrames.length / (2 * sizeof(uint32_t)); i++) {
-                if (__atomic_fetch_add(&incidents, 1, __ATOMIC_RELAXED) >= 32) {
-                    break;
-                }
-                vglog("flipdiag s=%u frame=%u submit=%llu dequeued=%llu fenceObserved=%llu mark=%llu-%llu status=%lu",
-                      pair[2 * i], pair[2 * i + 1], _submitted, dequeued, observed, markStart, markEnd,
-                      (unsigned long)status);
-            }
         }
     }
     _twinFrames = nil;
@@ -2463,10 +2224,6 @@ static dispatch_group_t vg_resource_uses(id resource) {
                                         {0, 0, 0}, {(uint32_t)t->_width, (uint32_t)t->_height, 1}};
                 VkBuffer twin = index ? t->_twin2.buffer : t->_twin.buffer;
                 gVk.vkCmdCopyImageToBuffer(_cb, t->_image, VK_IMAGE_LAYOUT_GENERAL, twin, 1, &tc);
-                if (_present && t->_width == 2560 && t->_height == 1600 && vg_clock_armed() &&
-                    (shown || vg_surface_is_scanout(t))) {
-                    vg_clock_probe(self, twin, pair[0], pair[1], index);
-                }
                 if (!_twinFrames) {
                     _twinFrames = [NSMutableData data];
                 }
@@ -2588,9 +2345,6 @@ static dispatch_group_t vg_resource_uses(id resource) {
             uint64_t submitStart = profile ? vg_now() : 0;
             NSMutableData *owned = nil;
             r = vg_submit(_cmdPool, &_cb, 1, fence, &_pendingCb, &owned);
-            if (_tintBuffer && vg_tint_record()) {
-                vglog("tintbuf submit cb%p vkcb%p pre%p result%d", self, _cb, _pendingCb, r);
-            }
             _pendingOwned = owned;
             uint64_t submitEnd = profile ? vg_now() : 0;
             if (profile) {

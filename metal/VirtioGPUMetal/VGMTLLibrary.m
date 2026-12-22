@@ -1579,12 +1579,7 @@ static NSArray<NSString *> *vg_library_modules(VGMTLLibrary *lib) {
     return _externNames.allObjects ?: vg_undefined_externs(vg_library_modules(self)).allObjects;
 }
 - (id<MTLFunction>)newExternFunctionWithName:(NSString *)name {
-    VGMTLFunction *f = vg_library_function(self, name, YES);
-    if (getenv("VGMTL_CI_EXPORTS") &&
-        (!f || [name isEqualToString:@"CUIHueSaturationKernel"] || [name isEqualToString:@"_ci_clamp_to_alpha"])) {
-        vglog("library: extern %s type %lu", name.UTF8String, (unsigned long)f.functionType);
-    }
-    return f;
+    return vg_library_function(self, name, YES);
 }
 // A name in a namespace ("Clear::clear_vertex", Maps) is the entry's C++ symbol: _ZN5Clear12clear_vertexE...
 static VGMTLFunction *vg_function_by_cxx_name(NSDictionary<NSString *, VGMTLFunction *> *fns, NSString *name) {
@@ -1970,11 +1965,6 @@ id<MTLLibrary> vg_new_library(id<MTLDevice> device, NSData *lib, NSError **error
         l->_pending = [table mutableCopy];
         l->_blobs = all;
         l->_read = [NSMutableSet set];
-        const char *mode = getenv("VGMTL_CI_EXPORTS");
-        if (mode && (!strcmp(mode, "none") || (!strcmp(mode, "coreui") && !exports[@"CUIHueSaturationKernel"]) ||
-                     (!strcmp(mode, "standard") && !exports[@"_ci_clamp_to_alpha"]))) {
-            [exports removeAllObjects];
-        }
         if (exports.count) {
             l->_externNames = [NSSet setWithArray:exports.allKeys];
             if (gNoVisible) {
@@ -2186,11 +2176,7 @@ id<MTLFunction> vg_function_from_ll(id<MTLDevice> device, NSString *ll, NSString
 id<MTLLibrary> vg_new_library_from_url(id<MTLDevice> device, NSData *lib, NSURL *url, NSError **error) {
     gNoVisible = [url.path containsString:@"/CoreImage.framework/"];
     id<MTLLibrary> l = vg_new_library(device, lib, error);
-    BOOL filtered = gNoVisible;
     gNoVisible = NO;
-    if (filtered && vg_debug_flag("stitchlog")) {
-        vglog("stitchlog entries only: %s, %lu names", url.lastPathComponent.UTF8String, (unsigned long)l.functionNames.count);
-    }
     return l;
 }
 

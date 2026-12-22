@@ -20,7 +20,6 @@ enum {
     vg_buffer _b;
     NSUInteger _length;
     MTLResourceOptions _options;
-    _Atomic BOOL _tintBacking;
     id<MTLDevice> _dev;
     // newBufferWithBytesNoCopy: the caller's memory; copied into _b each time the buffer is bound (Venus can't map
     // guest memory under a VkBuffer), so CPU writes made before encoding reach the GPU. GPU writes don't come back.
@@ -149,8 +148,6 @@ VGMTLTexture *vg_new_zero_color_texture(id<MTLDevice> device, MTLTextureDescript
 @public
     VkSampler _sampler;
     id<MTLDevice> _dev;
-    uint8_t _dbgMin, _dbgMag, _dbgMip, _dbgU, _dbgV, _dbgPixel, _dbgStaticPixel;
-    uint8_t _tileMin, _tileMag, _tileMip, _tileS, _tileT, _tileR, _tileW, _tileValid;
 }
 @property(readonly) id<MTLDevice> device;
 @property(readonly) NSString *label;
@@ -174,7 +171,6 @@ typedef struct {
     VkDescriptorType type;
     VkSampler fixed;   // a constexpr sampler of the shader's own (the translator's StaticSampler), else VK_NULL_HANDLE
 } vg_binding;
-VGMTLSamplerState *vg_debug_fixed_sampler(VkSampler handle);
 // The shader's constexpr samplers onto its bindings, from the translator's reflection (VGMTLTexture.m).
 void vg_apply_static_samplers(NSDictionary *refl, vg_binding *bindings, int n);
 int vg_spirv_bindings(NSData *spv, uint32_t set, vg_binding *out, int max, NSString **error);
@@ -182,9 +178,6 @@ NSData *vg_spirv_retarget_set(NSData *spv, uint32_t newSet);
 NSData *vg_spirv_alpha_to_green(NSData *spv, uint32_t locations);   // outputs at those locations store (r, a, b, a)
 void vg_texture_make_la(VGMTLTexture *t);   // an LA surface's texture: sampled (L, L, L, A) (VGMTLTexture.m)
 VkImageView vg_la_sample_view(VGMTLTexture *t);
-static inline BOOL vg_mask_size(NSUInteger width, NSUInteger height) {
-    return (width == 100 && height == 94) || (width == 90 && height == 80);
-}
 BOOL vg_spirv_has_push_constants(NSData *spv);   // DescriptorSet 0 -> newSet (NV's fragment move)
 
 @interface VGMTLCommandBuffer : NSObject <MTLCommandBuffer> {
@@ -213,9 +206,6 @@ BOOL vg_spirv_has_push_constants(NSData *spv);   // DescriptorSet 0 -> newSet (N
     void *_setMemo;   // recent descriptor sets by binding contents (5c round 4), see vg_write_set
     VkImage _feedbackImages[8];   // the open render pass's attachments in the feedback loop layout (vg_write_set)
     uint32_t _nfeedback;
-    unsigned _tintStep;
-    VkImage _tintPrevious;
-    _Atomic BOOL _tintBuffer;
     unsigned _setMemoNext;
     int _npools;
     uint32_t _setsInPool;
@@ -248,9 +238,6 @@ BOOL vg_spirv_has_push_constants(NSData *spv);   // DescriptorSet 0 -> newSet (N
 - (BOOL)upload:(const void *)bytes length:(NSUInteger)len buffer:(VkBuffer *)buf offset:(VkDeviceSize *)off;
 - (BOOL)scratch:(NSUInteger)len buffer:(VkBuffer *)buf offset:(VkDeviceSize *)off;   // like upload, nothing written
 @end
-
-void vg_tint_buffer(VGMTLTexture *tex, VGMTLCommandBuffer *cmd, const char *op, void *source, NSUInteger offset);
-BOOL vg_tint_record(void);
 
 @interface VGEncoder : NSObject {
 @public
