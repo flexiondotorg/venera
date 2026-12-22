@@ -48,8 +48,9 @@ while [ $# -gt 0 ]; do
   shift
 done
 [ "$(id -u)" = 0 ] || die "run as root: sudo $0"
+[ $DRY = 0 ] || say "Dry run: previewing Venera removal"
 if [ $AT_BOOT = 1 ]; then   # once only, whatever happens
-  printf '\n%s Venera: removing it at startup (install-venera remove)\n' "$(date '+%F %T')"
+  [ $DRY = 1 ] || printf '\n%s Venera: removing it at startup (install-venera remove)\n' "$(date '+%F %T')"
   run rm -f /Library/LaunchDaemons/local.venera.remove.plist
 fi
 
@@ -82,8 +83,10 @@ if [[ $(sw_vers -productVersion) = 10.15.* ]] || [ -f "$V/catalina.sha256" ]; th
       kextcache -update-volume / -v 3 >>"$WORK/cache.log" 2>&1 ||
       die "cache removal failed. Keep the Metal driver and restore the stopped guest set"
     rm "$V/catalina.sha256" || die "cannot remove the Catalina installation record"
+    say "Check the cache log and restore the private OpenCore and firmware separately."
+  else
+    say "Catalina: would move the kexts to quarantine and rebuild the boot cache"
   fi
-  say "Check the cache log and restore the private OpenCore and firmware separately."
 fi
 
 # ---- the app, the watcher, the Metal driver and its files ------------------------------------------------------------
@@ -107,7 +110,7 @@ fi
 if [ $CATALINA = 0 ] && [ -d /System/Library/Extensions/VirtioGPUMetal.bundle ]; then
   if [ -x "/Library/Application Support/Venera/sysvol.sh" ] &&
     csrutil authenticated-root status 2>/dev/null | grep -qi disabled; then
-    say "system volume: taking the driver out (a new snapshot, after the reboot)"
+    [ $DRY = 1 ] || say "system volume: taking the driver out (a new snapshot, after the reboot)"
     run "/Library/Application Support/Venera/sysvol.sh" remove
   else
     say "warning: the driver stays in /System/Library/Extensions until authenticated root is off (then:"
@@ -276,7 +279,7 @@ if [ $NO_OC = 0 ]; then
       cp "$BACKUP" "$CONFIG"
       die "config.plist didn't validate after the edit; restored the backup"
     }
-    say "OpenCore: VirtioGPU.kext$([ $KEEP_VIDEO = 1 ] || echo ", VeneraVideo.kext")$([ $GRAPHICS_ONLY = 0 ] && echo ", VeneraConsole.kext, VeneraBalloon.kext") removed, boot-args \"${NEW# }\" (backup: $BACKUP)"
+    [ $DRY = 1 ] || say "OpenCore: VirtioGPU.kext$([ $KEEP_VIDEO = 1 ] || echo ", VeneraVideo.kext")$([ $GRAPHICS_ONLY = 0 ] && echo ", VeneraConsole.kext, VeneraBalloon.kext") removed, boot-args \"${NEW# }\" (backup: $BACKUP)"
     cleanup
   fi
 fi
@@ -289,7 +292,11 @@ if [ $CATALINA = 1 ] && [ $DRY = 0 ]; then
   if launchctl print system/local.venera.watch >/dev/null 2>&1; then die "watcher still loaded"; fi
 fi
 say ""
-if [ $AT_BOOT = 1 ] && [ $DRY = 0 ]; then
+if [ $DRY = 1 ]; then
+  say "Dry run complete. Venera and OpenCore are unchanged."
+  exit 0
+fi
+if [ $AT_BOOT = 1 ]; then
   say "Venera removed; restarting"
   shutdown -r now
   exit 0

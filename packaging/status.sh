@@ -18,8 +18,8 @@ elif [ -d "$G" ]; then
 else
   echo "  Metal driver: not installed"
 fi
-[ -d /System/Library/Extensions/VirtioGPUMetal.bundle ] && echo "  system-volume copy: yes (Safari's WebGL can load it)" ||
-  echo "  system-volume copy: no (every app but Safari's WebGL)"
+[ -d /System/Library/Extensions/VirtioGPUMetal.bundle ] && echo "  system-volume copy: yes" ||
+  echo "  system-volume copy: no"
 if [ "$(sw_vers -buildVersion)" = 19H15 ]; then
   echo "  authenticated root: not available on Catalina"
 else
