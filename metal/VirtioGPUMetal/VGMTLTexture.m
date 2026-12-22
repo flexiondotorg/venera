@@ -2048,6 +2048,9 @@ id<MTLTexture> vg_new_buffer_texture(id<MTLBuffer> buffer, MTLTextureDescriptor 
     }
     VGMTLTexture *t = (VGMTLTexture *)vg_new_texture(buffer.device, d);
     if (t) {
+        if ([buffer isKindOfClass:[VGMTLBuffer class]]) {
+            t->_uses = ((VGMTLBuffer *)buffer)->_uses;
+        }
         t->_srcBuffer = buffer;
         t->_srcOffset = offset;
         t->_srcBpr = bpr;

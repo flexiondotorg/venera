@@ -16,6 +16,7 @@ enum {
 
 @interface VGMTLBuffer : NSObject <MTLBuffer> {
 @public
+    dispatch_group_t _uses;   // committed uses, including textures backed by this buffer
     vg_buffer _b;
     NSUInteger _length;
     MTLResourceOptions _options;

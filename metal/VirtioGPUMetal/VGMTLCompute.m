@@ -30,6 +30,13 @@ static void vg_tint_backing(id buffer, VGMTLCommandBuffer *cmd, const char *op, 
     }
 }
 @implementation VGMTLBuffer
+- (instancetype)init {
+    if ((self = [super init])) {
+        _uses = dispatch_group_create();
+    }
+    return self;
+}
+- (BOOL)isComplete { return dispatch_group_wait(_uses, DISPATCH_TIME_NOW) == 0; }
 - (kern_return_t)setOwnerWithIdentity:(task_id_token_t)identity { return KERN_SUCCESS; }   // memory accounting (5d)
 // The blob resource of this buffer's memory, for tools (5c: tools/blobtest).
 - (uint32_t)vgResId { return _b.subChunk ? 0 : vg_memory_res_id(_b.memory); }   // a shared chunk's is no buffer's
@@ -62,7 +69,7 @@ static void vg_tint_backing(id buffer, VGMTLCommandBuffer *cmd, const char *op, 
 // Metal's own no-copy path makes [[buffer class] alloc] and sends this (seen from WindowServer, 5b).
 - (instancetype)initStandinWithDevice:(id<MTLDevice>)device bytesNoCopy:(void *)pointer length:(NSUInteger)length
                           deallocator:(void (^)(void *, NSUInteger))deallocator {
-    if ((self = [super init])) {
+    if ((self = [self init])) {
         if (vg_vulkan_init() || vg_staging_get(length ? length : 4, &_b)) {
             return nil;
         }
@@ -2121,6 +2128,17 @@ static void vg_surface_debug(VGMTLTexture *t, const uint8_t *p) {
             atomically:NO];
     }
 }
+
+static dispatch_group_t vg_resource_uses(id resource) {
+    if ([resource isKindOfClass:[VGMTLTexture class]]) {
+        return ((VGMTLTexture *)resource)->_uses;
+    }
+    if ([resource isKindOfClass:[VGMTLBuffer class]]) {
+        return ((VGMTLBuffer *)resource)->_uses;
+    }
+    return nil;
+}
+
 - (void)finishWith:(MTLCommandBufferStatus)status fence:(VkFence)fence profile:(BOOL)profile {
     VGCALL("cb %p completing, status %lu", self, (unsigned long)status);
     uint64_t dequeued = vg_now(), observed = 0;
@@ -2305,10 +2323,11 @@ static void vg_surface_debug(VGMTLTexture *t, const uint8_t *p) {
     }
     _writeBacks = nil;
     // The fence and CPU copies are finished, including cleanup after an error.
-    // A completion handler may itself wait for the texture.
+    // A completion handler may itself check the resource.
     for (id resource in _keep) {
-        if ([resource isKindOfClass:[VGMTLTexture class]]) {
-            dispatch_group_leave(((VGMTLTexture *)resource)->_uses);
+        dispatch_group_t uses = vg_resource_uses(resource);
+        if (uses) {
+            dispatch_group_leave(uses);
         }
     }
     if (_wroteBack) {   // commitAndWaitUntilSubmitted's caller may go on: the surfaces hold this frame (round 23)
@@ -2382,8 +2401,9 @@ static void vg_surface_debug(VGMTLTexture *t, const uint8_t *p) {
     // Count each retained reference once, even while an earlier queue ticket
     // delays submission. finishWith: balances the same list before releasing it.
     for (id resource in _keep) {
-        if ([resource isKindOfClass:[VGMTLTexture class]]) {
-            dispatch_group_enter(((VGMTLTexture *)resource)->_uses);
+        dispatch_group_t uses = vg_resource_uses(resource);
+        if (uses) {
+            dispatch_group_enter(uses);
         }
     }
     if (_ticketed) {   // its turn may not have come: an earlier place on the queue is still uncommitted
