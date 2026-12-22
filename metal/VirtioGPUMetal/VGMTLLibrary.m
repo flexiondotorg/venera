@@ -627,8 +627,10 @@ static void vg_warm_start(NSString *ll, const char *stage, NSDictionary<NSNumber
     NSArray *sets = vg_warm_list()[[NSString stringWithFormat:@"%@ %s", name, stage]];
     NSData *lengths = nil;
     if ([sets.firstObject isKindOfClass:[NSString class]]) {
-        if (@available(macOS 11.0, *)) {
-            return;
+        if (!strcmp(stage, "kernel")) {   // the compute warm-up is specific to Catalina
+            if (@available(macOS 11.0, *)) {
+                return;
+            }
         }
         if (gStageInCount || ![sets.firstObject isEqual:vg_disk_key(NULL, ll, stage, fc, tg, tgCount)]) {
             return;

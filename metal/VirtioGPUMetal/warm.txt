@@ -80,6 +80,18 @@ fixed_vert_lph_spc vertex 1 0:00 3:00 46:00 53:01 54:01
 fixed_vert_lph_spc vertex 1 0:00 3:01 46:00 53:00 54:00
 sum_rgba_columns kernel 1 127:fb000000
 sum_rgba_rows kernel 1 127:fb000000
+# Tahoe 25G429: the first matching RenderBox input precedes these ten variants while Dock waits for its icons.
+primitive_image_fragment fragment when edd18af54468e139ba26b18b32941ae4ad698300b478c676a0a937866e767caa
+primitive_image_fragment fragment 1 0:c70240102b000000731400003d000000
+primitive_image_fragment fragment 1 0:8700411020000000731400003d000000
+primitive_image_fragment fragment 1 0:4700411020000000731400003d000000
+primitive_image_fragment fragment 1 0:8700410020000000731400003d000000
+primitive_image_fragment fragment 1 0:4700410020000000731400003d000000
+primitive_image_fragment fragment 1 0:870041102b000000731400003d000000
+primitive_image_fragment fragment 1 0:87004010160000007314000032000000
+primitive_image_fragment fragment 1 0:8700400019000000731400003d000000
+primitive_image_fragment fragment 1 0:4700400019000000731400003d000000
+primitive_image_fragment fragment 1 0:870040102c000000731400003d000000
 # Catalina 19H15: only on the first matching kernel input. The digest omits the translator and cache kind.
 VTMTSComputeFunction kernel when 6b6b712d693bfabd4b55068af700cbda2a44f7ef2a66a51bdaf2a6183ca9b3a9
 VTMTSComputeFunction kernel 1 0:41524742 1:00000000 2:41524742 3:ffffffff 4:ffffffff 5:ffffffff 6:ffffffff 7:ffffffff 8:ffffffff 9:ffffffff 10:ffffffff 11:ffffffff 12:ffffffff 13:00000000 14:ffffffff 15:ffffffff 16:ffffffff 17:ffffffff 18:ffffffff 19:ffffffff 20:ffffffff 21:ffffffff 22:ffffffff 23:ffffffff 24:ffffffff 25:ffffffff 26:ffffffff 27:ffffffff 28:ffffffff 29:ffffffff 30:ffffffff 31:ffffffff 32:ffffffff 33:ffffffff 34:ffffffff 35:ffffffff 36:ffffffff 37:ffffffff 38:ffffffff 39:ffffffff 40:ffffffff 41:ffffffff 42:01000000 43:ffffffff 44:ffffffff 45:ffffffff 46:05000000 47:00000000 48:05000000 49:05000000 50:01 51:00 52:00 53:00 54:00 55:00 56:00 57:00 58:00 59:00 60:00 61:00 62:00 63:00 64:01000000 65:00 66:00 67:00 68:00 69:00 70:00 71:00000000 72:00 73:00 74:00 75:00 76:00 77:00 78:00 79:00 80:00 81:00 82:00 83:00 84:00 85:01000000 86:00 87:02000000 88:02000000 89:02000000 90:02000000 91:00000000 92:00000000 93:00000000 94:00000000 95:02000000 96:02000000 97:02000000 98:02000000 99:01
