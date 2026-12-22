@@ -23,6 +23,7 @@
 #import <os/log.h>
 #import <stdio.h>
 #import <string.h>
+#import <sys/utsname.h>
 
 
 @interface MTLIOAccelDevice : NSObject
@@ -360,7 +361,14 @@ id vg_compute_reflection(id<MTLFunction> fn);   // VGMTLReflection.m
     // Catalina through Sonoma need CoreGraphics loaded to select the default device after enumeration.
     // The process policy above also admits clients without VGMTL_ENABLE.
     NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
-    if ((os.majorVersion == 10 && os.minorVersion == 15) || (os.majorVersion >= 11 && os.majorVersion <= 14)) {
+    BOOL needsCG = (os.majorVersion == 10 && os.minorVersion == 15) || (os.majorVersion >= 11 && os.majorVersion <= 14);
+    if (os.majorVersion == 10 && os.minorVersion == 16) {
+        // Older SDK clients see 10.16 on Big Sur and later. Keep the same upper bound in compatibility mode.
+        struct utsname host;
+        int darwin = uname(&host) == 0 ? atoi(host.release) : 0;
+        needsCG = darwin >= 20 && darwin <= 23;
+    }
+    if (needsCG) {
         static dispatch_once_t once;
         dispatch_once(&once, ^{
             if (!dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY | RTLD_LOCAL)) {
