@@ -225,6 +225,3 @@ void vg_gl_tag_reflection(id r, MTLRenderPipelineDescriptor *d) {
 @implementation VGMTLCommandBuffer (GL)
 - (void)commitAndHold { [self commit]; }
 @end
-@implementation VGMTLTexture (GL)
-- (void)waitUntilComplete { }   // reads of a texture (getBytes) wait for its writes themselves
-@end

@@ -984,6 +984,9 @@ BOOL vg_surface_full_write(VGMTLTexture *t, NSUInteger x, NSUInteger y, NSUInteg
 
 @implementation VGMTLTexture
 @synthesize label = _label;
+// SkyLight polls this before it lets a client draw into a window backing again.
+- (BOOL)isComplete { return dispatch_group_wait(_uses, DISPATCH_TIME_NOW) == 0; }
+- (void)waitUntilComplete { dispatch_group_wait(_uses, DISPATCH_TIME_FOREVER); }
 - (kern_return_t)setOwnerWithIdentity:(task_id_token_t)identity { return KERN_SUCCESS; }   // memory accounting (5d)
 - (void)didModifyData { }   // IOSurface contents are pulled by seed anyway
 - (id<MTLDevice>)device { return _dev; }
@@ -1283,6 +1286,7 @@ static VGMTLTexture *vg_new_texture_impl(id<MTLDevice> device, MTLTextureDescrip
         usage |= VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;   // framebuffer fetch in place (mode 4)
     }
     VGMTLTexture *t = [VGMTLTexture new];
+    t->_uses = dispatch_group_create();
     t->_samples = samples;
     t->_swz = d.swizzle;
     t->_dev = device;
@@ -1734,6 +1738,7 @@ id<MTLTexture> vg_texture_view_swz(VGMTLTexture *p, MTLPixelFormat pf, MTLTextur
     }
     VGCALL("texture view of %p: format %lu type %lu -> %p", p, (unsigned long)pf, (unsigned long)type, t);
     t->_parent = p;
+    t->_uses = p->_uses;
     t->_swz = swz;
     t->_dev = p->_dev;
     t->_image = p->_image;
@@ -1769,6 +1774,7 @@ static BOOL vg_siblings_on(void);
 @interface VGSurfaceGroup : NSObject {
 @public
     NSHashTable<VGMTLTexture *> *roots;   // weak
+    dispatch_group_t uses;
     uint64_t gen;                         // GPU writes submitted so far, to any of them
 }
 @end
@@ -2306,8 +2312,10 @@ id<MTLTexture> vg_new_surface_texture(id<MTLDevice> device, MTLTextureDescriptor
     if (!group) {
         group = [VGSurfaceGroup new];
         group->roots = [NSHashTable weakObjectsHashTable];
+        group->uses = t->_uses;
         [groups setObject:group forKey:gkey];
     }
+    t->_uses = group->uses;
     pthread_mutex_unlock(&rootsLock);
     t->_surface = (IOSurfaceRef)CFRetain(surface);
     if (vg_surface_is_la(surface)) {

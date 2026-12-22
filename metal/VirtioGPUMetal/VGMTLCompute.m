@@ -2304,6 +2304,13 @@ static void vg_surface_debug(VGMTLTexture *t, const uint8_t *p) {
         }
     }
     _writeBacks = nil;
+    // The fence and CPU copies are finished, including cleanup after an error.
+    // A completion handler may itself wait for the texture.
+    for (id resource in _keep) {
+        if ([resource isKindOfClass:[VGMTLTexture class]]) {
+            dispatch_group_leave(((VGMTLTexture *)resource)->_uses);
+        }
+    }
     if (_wroteBack) {   // commitAndWaitUntilSubmitted's caller may go on: the surfaces hold this frame (round 23)
         dispatch_semaphore_signal(_wroteBack);
     }
@@ -2372,6 +2379,13 @@ static void vg_surface_debug(VGMTLTexture *t, const uint8_t *p) {
     dispatch_group_enter(_completedHandled);
     dispatch_group_enter(_fenced);
     _fencedEntered = YES;
+    // Count each retained reference once, even while an earlier queue ticket
+    // delays submission. finishWith: balances the same list before releasing it.
+    for (id resource in _keep) {
+        if ([resource isKindOfClass:[VGMTLTexture class]]) {
+            dispatch_group_enter(((VGMTLTexture *)resource)->_uses);
+        }
+    }
     if (_ticketed) {   // its turn may not have come: an earlier place on the queue is still uncommitted
         [(VGMTLCommandQueue *)_commandQueue vg_ready:self ticket:_ticket];
     } else {

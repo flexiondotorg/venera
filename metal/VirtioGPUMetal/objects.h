@@ -34,6 +34,7 @@ id<MTLBuffer> vg_new_buffer_nocopy(id<MTLDevice> device, void *pointer, NSUInteg
 
 @interface VGMTLTexture : NSObject <MTLTexture> {
 @public
+    dispatch_group_t _uses;   // committed uses of this image, shared by its views and IOSurface plane
     VkImage _image;
     VkDeviceMemory _memory;
     VkImageView _view;
