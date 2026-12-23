@@ -348,15 +348,19 @@ map the driver executable there. WebGL needs a copy in `/System/Library/Extensio
 there needs SIP's authenticated root off (csr bit `0x800`; `--set-security` sets `0xA03`, which includes it), and a
 new system snapshot, as OpenCore Legacy Patcher does for its root patches.
 
-A macOS update replaces the system volume and takes that copy with it. The watcher (a LaunchDaemon, at boot, every
-30 minutes and when its folders change) notices, points `/Library/GPUBundles` at the kept copy at once so the desktop
-and every app keep Metal (only Safari's WebGL waits), and asks the logged-in user whether to reinstall the system
-copy; on yes it does, and offers to restart. If it can't (authenticated root is on again), it says why and what to
+A macOS update replaces the system volume and removes that copy. On Tahoe the graphics-only kit keeps
+`/Library/GPUBundles/VirtioGPUMetal.bundle` linked to the retained driver. WindowServer can start before
+the watcher runs. When the active snapshot contains the matching driver, the watcher selects
+`VirtioGPUMetalSystem` for new Metal clients, including Safari. This selection expires at restart.
+
+The watcher runs at boot, every 30 minutes and when its folders change. If the system copy is missing,
+it asks the logged-in user whether to reinstall it. Choose Reinstall and Restart to restore hardware WebGL.
+If the watcher cannot reinstall because authenticated root is on again, it says why and what to
 run. "Not now" is remembered until the macOS build changes; `sudo "/Library/Application Support/Venera/venera-watch.sh" --ask`
 asks again. Its log is `/Library/Application Support/Venera/watch.log`; `./status.sh` shows where the driver is loaded from.
 
 After the reboot the desktop looks the same, but `sudo ./status.sh` should show the three kexts loaded,
-`MetalPluginName` `VirtioGPUMetal`, a growing flip count (`VirtioGPUBlobFlips`) and the driver's location.
+`MetalPluginName` (`VirtioGPUMetal` or `VirtioGPUMetalSystem`), a growing flip count (`VirtioGPUBlobFlips`) and the driver's location.
 
 The first minutes after the first boot are slower: the driver translates each new shader the first time it is needed
 (a few seconds for large ones) and keeps it on disk. The watcher also gathers every process's translations into one

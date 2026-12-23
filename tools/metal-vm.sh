@@ -5,6 +5,7 @@
 #   metal-vm.sh probe      mtlprobe as the console user, then the plugin's log
 X=/Volumes/VGPU
 T=/var/tmp/vgpu
+V="/Library/Application Support/Venera"
 case "$1" in
 install)
   set -e
@@ -39,10 +40,16 @@ devinstall)   # 5d: the bundle in a writable folder, /Library/GPUBundles pointed
   [ -L /Library/GPUBundles/VirtioGPUMetal.bundle ] || [ ! -e /Library/GPUBundles/VirtioGPUMetal.bundle ] || {
     echo "/Library/GPUBundles/VirtioGPUMetal.bundle is a folder: not replacing it"; exit 1; }
   ln -sfn "$D/VirtioGPUMetal.bundle" /Library/GPUBundles/VirtioGPUMetal.bundle
+  [ ! -x "$V/select-metal" ] || "$V/select-metal" VirtioGPUMetal
   ls -la /Library/GPUBundles/VirtioGPUMetal.bundle
   ;;
 sysinstall)   # back to the system-volume copy (packaging/sysvol.sh install made it)
-  ln -sfn /System/Library/Extensions/VirtioGPUMetal.bundle /Library/GPUBundles/VirtioGPUMetal.bundle
+  if [ -x "$V/select-metal" ]; then
+    ln -sfn /Library/GPUBundles/Venera/VirtioGPUMetal.bundle /Library/GPUBundles/VirtioGPUMetal.bundle &&
+      launchctl kickstart system/local.venera.watch || exit 1
+  else
+    ln -sfn /System/Library/Extensions/VirtioGPUMetal.bundle /Library/GPUBundles/VirtioGPUMetal.bundle
+  fi
   ls -la /Library/GPUBundles/VirtioGPUMetal.bundle
   ;;
 arm | disarm | wsarm | withdraw | legacy)

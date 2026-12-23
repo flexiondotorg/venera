@@ -3,7 +3,7 @@
 # (/Library/LaunchDaemons/local.venera.watch.plist: at boot, every 30 minutes, and when its folders change).
 #
 # The driver lives on the system volume (/System/Library/Extensions, packaging/sysvol.sh) because Safari's graphics
-# process may only load code from there; /Library/GPUBundles/VirtioGPUMetal.bundle points at it. A macOS update
+# process may only load code from there. A macOS update
 # replaces the system volume and takes the driver with it. Then this:
 #   1. points /Library/GPUBundles at the copy kept in /Library/GPUBundles/Venera, so the desktop and every app
 #      keep Metal at once (only Safari's WebGL waits);
@@ -22,6 +22,18 @@ BUILD=$(sw_vers -buildVersion)
 log() { echo "$(date '+%F %T') $*" >>"$LOG"; }
 same() { cmp -s "$1/Contents/MacOS/VirtioGPUMetal" "$2/Contents/MacOS/VirtioGPUMetal"; }
 point() {
+  # The Tahoe graphics kit always boots with the kept copy. Only the registry selection expires at reboot.
+  if [ -x "$V/select-metal" ]; then
+    local name=VirtioGPUMetal i
+    [ "$1" = "$SYS" ] && name=VirtioGPUMetalSystem
+    # The accelerator registers before it publishes MetalPluginName.
+    for i in 1 2 3 4 5; do
+      "$V/select-metal" "$name" && return 0
+      sleep 1
+    done
+    log "could not select $name"
+    return 1
+  fi
   [ "$(readlink "$G" 2>/dev/null)" = "$1" ] && return
   [ -e "$G" ] && [ ! -L "$G" ] && { log "$G is a folder, not ours to replace"; return; }
   ln -sfn "$1" "$G" && log "$G -> $1"
@@ -152,7 +164,7 @@ if [ -e "$V/NO_SYSVOL" ]; then
   exit 0
 fi
 if [ -d "$SYS" ] && same "$SYS" "$KEEP"; then
-  point "$SYS"
+  point "$SYS" || exit 1
   [ -n "$(state pending)" ] && set_state pending ""   # the reinstall took
   exit 0
 fi

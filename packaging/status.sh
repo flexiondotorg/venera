@@ -11,6 +11,9 @@ else
   kmutil showloaded 2>/dev/null
 fi | grep -E 'homelab\.VirtioGPU' | awk '{print "  " $6, $7}' || true
 G=/Library/GPUBundles/VirtioGPUMetal.bundle
+if ioreg -w0 -rc VirtioGPUAccel -d1 2>/dev/null | grep -q '"MetalPluginName" = "VirtioGPUMetalSystem"'; then
+  G=/Library/GPUBundles/VirtioGPUMetalSystem.bundle
+fi
 if [ -L "$G" ]; then
   echo "  Metal driver: $G -> $(readlink "$G")$([ -e "$G" ] || echo ' (MISSING)')"
 elif [ -d "$G" ]; then

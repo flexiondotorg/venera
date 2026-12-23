@@ -125,6 +125,9 @@ if [ $CATALINA = 0 ] && [ -d /System/Library/Extensions/VirtioGPUMetal.bundle ];
     say "  sudo sysvol.sh remove); nothing loads it with the rest gone"
   fi
 fi
+if [ -e "$V/select-metal" ]; then
+  run rm -f "$V/select-metal" /Library/GPUBundles/VirtioGPUMetalSystem.bundle
+fi
 run rm -rf /Library/GPUBundles/VirtioGPUMetal.bundle /Library/GPUBundles/Venera
 # the Retina display override (Venera's, for QEMU's display)
 OVR=/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-4914

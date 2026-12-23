@@ -12,8 +12,7 @@
 #   3. /Library/Extensions: VirtioGPUFramebuffer.kext and VirtioGPUAccel.kext, then rebuilds the Auxiliary KC
 #   4. the Metal driver (over Venus): kept in /Library/GPUBundles/Venera, copied onto the system volume
 #      (/System/Library/Extensions, a new blessed snapshot: sysvol.sh) where Safari's sandboxed graphics process can
-#      load it, and /Library/GPUBundles/VirtioGPUMetal.bundle pointing at it; and the watcher (local.venera.watch),
-#      which keeps it there across macOS updates, asking before it reinstalls
+#      load it, and the watcher (local.venera.watch), which asks before reinstalling after macOS updates
 #      ... and the Retina display override (/Library/Displays/.../DisplayVendorID-4914/DisplayProductID-1234)
 #   5. the Venera app (/Applications/Venera.app, started at login by local.venera.helper): it asks the watcher's
 #      questions as notifications and shows what runs; --no-app leaves it out (the watcher then asks in dialogs)
@@ -605,6 +604,8 @@ say "Auxiliary KC: VirtioGPUFramebuffer and VirtioGPUAccel in"
 fi
 
 # ---- 4. the Metal driver -------------------------------------------------------------------------------------------
+# Stop the old watcher before changing the links it watches.
+[ $DRY = 1 ] || [ $CATALINA = 1 ] || launchctl bootout system/local.venera.watch 2>/dev/null
 # the kept copy lives under /Library/GPUBundles: WindowServer's sandbox maps code from there, not from $V
 K=/Library/GPUBundles/Venera
 run mkdir -p "$V" "$K"
@@ -640,9 +641,16 @@ if [ -f "$PAYLOAD/Support/pool.tar.gz" ]; then
 fi
 # without the system-volume copy by choice (the package's "Safari WebGL" unticked): the watcher doesn't offer it
 if [ $NO_SYSVOL = 1 ]; then run touch "$V/NO_SYSVOL"; else run rm -f "$V/NO_SYSVOL"; fi
-# /Library/GPUBundles' bundle is a symlink from now on: to the kept copy until the system-volume copy is in
+# Tahoe can start WindowServer before launchd starts the watcher. Keep its boot name on the Data volume.
+if [[ "$GRAPHICS_TARGET:$VER:$LEVEL" == 13.0:26.*:4 ]]; then
+  run install -o root -g wheel -m 755 "$PAYLOAD/Support/select-metal" "$V/select-metal" || die "cannot install select-metal"
+  run ln -sfn /System/Library/Extensions/VirtioGPUMetal.bundle /Library/GPUBundles/VirtioGPUMetalSystem.bundle ||
+    die "cannot link the system Metal driver"
+elif [ -e "$V/select-metal" ]; then
+  run rm -f "$V/select-metal" /Library/GPUBundles/VirtioGPUMetalSystem.bundle
+fi
 [ -L /Library/GPUBundles/VirtioGPUMetal.bundle ] || run rm -rf /Library/GPUBundles/VirtioGPUMetal.bundle
-run ln -sfn "$K/VirtioGPUMetal.bundle" /Library/GPUBundles/VirtioGPUMetal.bundle
+run ln -sfn "$K/VirtioGPUMetal.bundle" /Library/GPUBundles/VirtioGPUMetal.bundle || die "cannot link the kept Metal driver"
 SYSVOL="kept copy only (--no-system-volume)"
 if [ $NO_SYSVOL = 0 ]; then
   if [ $AUTHROOT_OFF = 1 ]; then
@@ -688,7 +696,6 @@ fi
 run cp "$PAYLOAD/Support/local.venera.watch.plist" /Library/LaunchDaemons/
 run chown root:wheel /Library/LaunchDaemons/local.venera.watch.plist
 run chmod 644 /Library/LaunchDaemons/local.venera.watch.plist
-[ $DRY = 1 ] || [ $CATALINA = 1 ] || launchctl bootout system/local.venera.watch 2>/dev/null
 run launchctl bootstrap system /Library/LaunchDaemons/local.venera.watch.plist
 if [ $CATALINA = 1 ]; then
   if [ $DRY = 1 ]; then

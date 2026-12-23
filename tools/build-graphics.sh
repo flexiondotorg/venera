@@ -95,6 +95,7 @@ fi
 
 bundle=payload/GPUBundles/VirtioGPUMetal.bundle
 binaries=("$bundle"/Contents/{MacOS/*,Resources/*.dylib} "${tools[@]}")
+if [[ $MACOS_MIN == 13.0 ]]; then binaries+=(payload/Support/select-metal); fi
 if [[ $MACOS_MIN != 10.14 ]]; then
   for kext in payload/OpenCore/VirtioGPU.kext payload/Extensions/VirtioGPU{Framebuffer,Accel}.kext; do
     codesign --verify --strict "$kext"

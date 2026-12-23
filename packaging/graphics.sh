@@ -12,6 +12,11 @@ cp -R build/VirtioGPU.kext "$P/OpenCore/"
 cp -R build/VirtioGPUFramebuffer.kext build/VirtioGPUAccel.kext "$P/Extensions/"
 cp -R build/VirtioGPUMetal.bundle "$P/GPUBundles/"
 cp packaging/{sysvol.sh,venera-watch.sh,local.venera.watch.plist} "$P/Support/"
+if [ "$target" = 13.0 ]; then
+  xcrun clang -arch x86_64 -mmacosx-version-min="$target" -O2 -Wall -fobjc-arc \
+    -framework Foundation -framework IOKit packaging/select-metal.m -o "$P/Support/select-metal"
+  codesign -f -s - "$P/Support/select-metal"
+fi
 cp VERSION LICENSE NOTICE.md "$D/"
 {
   printf '%s\n' '# Graphics-only test build' '' \
