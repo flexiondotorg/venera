@@ -141,6 +141,11 @@ fi
 case "$(readlink "$G" 2>/dev/null)" in
 /Library/GPUBundles/Venera/dev/*) exit 0 ;;   # a developer's build (tools/deploy.sh devmetal): left alone
 esac
+# An earlier install can leave a system copy behind after an explicit opt-out.
+if [ -e "$V/NO_SYSVOL" ]; then
+  point "$KEEP"
+  exit 0
+fi
 if [ -d "$SYS" ] && same "$SYS" "$KEEP"; then
   point "$SYS"
   [ -n "$(state pending)" ] && set_state pending ""   # the reinstall took
@@ -149,8 +154,6 @@ fi
 
 # The system copy is gone or isn't this version: every app keeps Metal from the kept copy.
 point "$KEEP"
-# installed without it on purpose (--no-system-volume): nothing to offer
-[ -e "$V/NO_SYSVOL" ] && [ ! -d "$SYS" ] && exit 0
 WHY="the Metal driver is no longer on the system volume"
 [ -d "$SYS" ] && WHY="the Metal driver on the system volume is a different version from the one installed"
 [ "$ASK" = 0 ] && [ "$(state declined)" = "$BUILD" ] && exit 0
@@ -160,16 +163,18 @@ NOTE=""
 [ -n "$TESTED" ] && [ "$TESTED" != "$BUILD" ] &&
   NOTE=" This macOS build ($BUILD) is not the one Venera was tested on ($TESTED); if the desktop misbehaves after the restart, the driver falls back to the software desktop by itself."
 if ! csrutil authenticated-root status 2>/dev/null | grep -qi disabled; then
+  [ "$ASK" = 0 ] && [ "$(state warned)" = "$BUILD" ] && exit 0
   log "$WHY; authenticated root is on, so it can't go back yet"
-  r=$(dialog "Venera: $WHY (a macOS update replaces the system volume). Apps still use the driver, but Safari's graphics process can only load it from the system volume, so WebGL in Safari is off.
+  r=$(dialog "Venera: $WHY (a macOS update replaces the system volume). Apps still use the driver, but Safari cannot use hardware WebGL without the system copy.
 
 Putting it back needs SIP's authenticated root off: in Terminal run
 sudo \"$V/sysvol.sh\" csr
 then restart, and Venera will ask again.$NOTE" "OK")
-  [ -n "$r" ] && set_state declined "$BUILD"
+  # Acknowledging the warning is not a refusal to reinstall after the restart.
+  [ -n "$r" ] && set_state warned "$BUILD"
   exit 0
 fi
-r=$(dialog "Venera: $WHY (a macOS update replaces the system volume). Apps still use the driver, but WebGL in Safari is off until it is back on the system volume.
+r=$(dialog "Venera: $WHY (a macOS update replaces the system volume). Apps still use the driver, but Safari cannot use hardware WebGL without the system copy.
 
 Reinstall it now? It takes effect after a restart.$NOTE" "Not now" "Reinstall")
 case "$r" in
@@ -187,7 +192,7 @@ Reinstall)
 
 $(echo "$out" | tail -3)
 
-Apps still use the driver; Safari's WebGL stays off. The log is $LOG." "OK" >/dev/null
+Apps still use the driver. Safari still lacks hardware WebGL. The log is $LOG." "OK" >/dev/null
     set_state declined "$BUILD"
   fi
   ;;

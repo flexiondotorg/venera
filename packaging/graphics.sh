@@ -6,6 +6,7 @@ case $D in /*) ;; *) D=$PWD/$D ;; esac
 cd "$(dirname "$0")/.."
 mkdir "$D"
 P=$D/payload
+target=${MACOS_MIN:-13.0}
 mkdir -p "$P"/{OpenCore,Extensions,GPUBundles,Support} "$D/licenses"
 cp -R build/VirtioGPU.kext "$P/OpenCore/"
 cp -R build/VirtioGPUFramebuffer.kext build/VirtioGPUAccel.kext "$P/Extensions/"
@@ -15,9 +16,19 @@ cp VERSION LICENSE NOTICE.md "$D/"
 {
   printf '%s\n' '# Graphics-only test build' '' \
     'Use only in a disposable x86_64 macOS guest. Keep a stopped copy of its disks, OpenCore and firmware together.' \
-    'Install Venera Graphics.pkg leaves OpenCore and security settings alone. It does not load the transport at boot.' \
-    'Use install.sh --help for the OpenCore comparison. Use install-venera in Recovery to install or remove graphics.' \
-    'Recovery installation changes SIP and AMFI. Removal does not restore them. Restore the saved guest to undo them.' \
+    "Graphics deployment target: $target."
+  if [ "$target" = 13.0 ]; then
+    printf '%s\n' \
+      'On Sonoma, Sequoia and Tahoe, Install Venera Graphics.pkg and Recovery enable hardware WebGL in Safari.' \
+      'They change OpenCore (SIP 0xA03, relaxed AMFI), disable authenticated root and break the system seal.' \
+      'Restart to apply the settings. The installer can restart the guest again to activate the system copy.' \
+      'For the same installation from Terminal use sudo ./install.sh --set-security.' \
+      'To skip the copy use sudo ./install.sh --set-security --no-system-volume instead.'
+  else
+    echo 'Install Venera Graphics.pkg leaves OpenCore and security settings alone. It does not load the transport at boot.'
+  fi
+  printf '%s\n' \
+    'Use install-venera in Recovery to install or remove graphics. Removal does not restore the security settings.' \
     'The upstream guide below describes the full distribution. This build has no app, agent or video driver.' ''
   cat docs/INSTALL.md
 } >"$D/INSTALL.md"
@@ -28,7 +39,12 @@ cp "${MESA:-$HOME/src/mesa}/docs/license.rst" "$D/licenses/Mesa-license.rst"
 # The installed uninstaller and startup jobs must retain this choice without the archive or environment.
 for f in install.sh uninstall.sh status.sh recovery/install-venera; do
   dest=$D/${f##*/}
-  awk '/^GRAPHICS_ONLY=0$/ { $0="GRAPHICS_ONLY=1"; n++ } { print } END { exit n != 1 }' "packaging/$f" >"$dest"
+  awk -v target="$target" '
+    /^GRAPHICS_ONLY=0$/ { $0="GRAPHICS_ONLY=1"; n++ }
+    /^GRAPHICS_TARGET=$/ { $0="GRAPHICS_TARGET=" target }
+    { print }
+    END { exit n != 1 }
+  ' "packaging/$f" >"$dest"
   chmod 755 "$dest"
   /bin/bash -n "$dest"
 done
@@ -44,12 +60,15 @@ mkdir "$D/Recovery"
 COPYFILE_DISABLE=1 tar -czf "$D/Recovery/Venera-$VERSION.tar.gz" -C "$V" "Venera-$VERSION"
 mv "$V/Venera-$VERSION" "$V/release"
 
-# The package-only control must not edit OpenCore or change the guest's security settings.
-cat >"$B/normal/postinstall" <<'POSTINSTALL'
-#!/bin/bash
-[ "$3" = / ] || exit 1
-exec "/Library/Application Support/Venera/release/install.sh" --no-opencore --no-system-volume --no-app --no-agent
-POSTINSTALL
+# The older packages remain controls that never edit OpenCore.
+normal=(--no-opencore --no-system-volume)
+stage=(--set-security --no-system-volume)
+if [ "$target" = 13.0 ]; then
+  normal=(--set-security)
+  stage=(--set-security)
+fi
+printf '%s\n' '#!/bin/bash' '[ "$3" = / ] || exit 1' \
+  "exec \"/Library/Application Support/Venera/release/install.sh\" ${normal[*]} --no-app --no-agent" >"$B/normal/postinstall"
 chmod 755 "$B/normal/postinstall"
 pkgbuild --analyze --root "$B/root" "$B/components.plist"
 i=0
@@ -66,7 +85,7 @@ mkdir "$B/root/Library/LaunchDaemons"
 cp packaging/recovery/local.venera.finish.plist "$B/root/Library/LaunchDaemons/"
 cp packaging/recovery/stage-postinstall "$B/stage/postinstall"
 : >"$V/finish-first"
-printf '%s\n' --set-security --no-system-volume --no-app --no-agent >"$V/finish-args"
+printf '%s\n' "${stage[@]}" --no-app --no-agent >"$V/finish-args"
 chmod 600 "$V/finish-args"
 pkgbuild "${args[@]}" --scripts "$B/stage" --identifier local.homelab.venera.graphics.stage "$B/stage.pkg"
 productbuild --package "$B/stage.pkg" "$D/Recovery/Venera Stage.pkg"

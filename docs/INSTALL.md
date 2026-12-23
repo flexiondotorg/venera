@@ -331,6 +331,17 @@ draws wrong usually shows up there, and that list is the report that helps.
 
 ### Why the system volume, and the watcher
 
+The 13.0 graphics-only kit on the AMD branch enables hardware WebGL by default on macOS 14 (Sonoma),
+15 (Sequoia) and 26 (Tahoe). The package, Recovery and `sudo ./install.sh` change OpenCore to
+`0xA03`, relax AMFI and install the system copy. This breaks the system seal. Keep a stopped copy of
+the guest disk, OpenCore and firmware together. An existing `0x203` guest needs a restart before
+the installer can write the copy and another to activate it. Removal does not reseal the system.
+
+To keep authenticated root enabled, use `sudo ./install.sh --set-security --no-system-volume` instead.
+Without the system copy, Safari used software WebGL on Sonoma and failed to draw WebGL on Sequoia
+and Tahoe. To check acceleration, verify that WebKit's GPU process loads the system bundle and logs
+RADV while the WebGL page draws. The browser's "Apple GPU" label alone does not identify the renderer.
+
 On Ventura 13.7.8, Safari 16.6 creates WebGL contexts in WebContent. It can load the driver from
 `/Library/GPUBundles` without changing the system volume. On Tahoe 26.7.4, Safari's GPU process cannot
 map the driver executable there. WebGL needs a copy in `/System/Library/Extensions`. Writing

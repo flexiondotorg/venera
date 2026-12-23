@@ -25,6 +25,7 @@
 # Recovery's bash is 3.2: nothing newer here.
 set -u
 GRAPHICS_ONLY=0
+GRAPHICS_TARGET=
 HERE=$(cd "$(dirname "$0")" && pwd)
 ACTION=install
 VOL=""
@@ -144,6 +145,12 @@ INSTALLED=0
 choices() {   # the package's choices; sets VIDEO APP AGENT WEBGL (1 or 0); auto: the flags'
   if [ $GRAPHICS_ONLY = 1 ]; then
     VIDEO=0 APP=0 AGENT=0 WEBGL=0
+    if [ "$GRAPHICS_TARGET" = 13.0 ]; then
+      say "On Sonoma, Sequoia and Tahoe, Safari WebGL needs a system copy of the Metal driver."
+      say "This changes OpenCore (SIP 0xA03, relaxed AMFI), disables authenticated root and breaks the system seal."
+      yes_no "Install graphics with this system copy and restart as needed?" n || die "nothing changed"
+      return 0
+    fi
     yes_no "Install only graphics and change OpenCore security (SIP 0x203, AMFI relaxed, no system-volume copy)?" n ||
       die "nothing changed"
     return 0
@@ -170,7 +177,7 @@ if [ $INSTALLED = 0 ]; then
   [ -f "$R/Venera Stage.pkg" ] || die "no Recovery/Venera Stage.pkg on this CD"
   say ""
   say "$(basename "$APPI" .app | sed 's/^Install //') installs onto \"$VOL\" with Venera $VER: at macOS's first startup"
-  say "Venera installs and the VM restarts once, then Setup Assistant runs on the host's GPU. The installer downloads"
+  say "Venera installs and the VM restarts once or twice, then Setup Assistant runs on the host's GPU. The installer downloads"
   say "macOS from Apple (the VM needs its network), as Reinstall macOS does, and restarts by itself."
   choices
   # the choices' markers first: the stage's postinstall starts the install as soon as it is in (VM 110 read no
@@ -265,7 +272,7 @@ ARGS="--set-security"
 --no-app"
 [ $AGENT = 1 ] || ARGS="$ARGS
 --no-agent"
-[ $WEBGL = 1 ] || ARGS="$ARGS
+[ $WEBGL = 1 ] || [ "$GRAPHICS_TARGET" = 13.0 ] || ARGS="$ARGS
 --no-system-volume"
 yes_no "Go ahead?" y || die "nothing changed"
 copy_release

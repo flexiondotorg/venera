@@ -39,6 +39,7 @@
 # 2 = the virtio-gpu framebuffer with the software compositor, Metal only for allow-listed test tools.
 set -u
 GRAPHICS_ONLY=0
+GRAPHICS_TARGET=
 HERE=$(cd "$(dirname "$0")" && pwd)
 PAYLOAD=$HERE/payload
 LEVEL=4
@@ -140,6 +141,10 @@ while [ $# -gt 0 ]; do
     if [ $GRAPHICS_ONLY = 1 ]; then
       say "sudo ./install.sh [--level 4|2] [--oc /Volumes/EFI | --no-opencore] [--set-security] [--no-system-volume] [--dry-run]"
       say "Graphics only. The guest agent, app and video driver are not managed."
+      if [ "$GRAPHICS_TARGET" = 13.0 ]; then
+        say "On macOS 14, 15 and 26, the default changes OpenCore for Safari WebGL (0xA03, relaxed AMFI, broken seal)."
+        say "Use --set-security --no-system-volume to skip the copy and keep authenticated root enabled."
+      fi
     else sed -n '2,34p' "$0"; fi
     exit 0 ;;
   *) die "unknown option $1 (--help)" ;;
@@ -172,14 +177,22 @@ fi
 VER=$(sw_vers -productVersion)
 BUILD=$(sw_vers -buildVersion)
 CATALINA=0
-case $VER in
-26.*) ;;
-10.15.*)
+# Recovery may be a different release. Decide on the running guest, including on the finish pass.
+WEBGL_COPY=0
+case "$GRAPHICS_TARGET:$VER" in
+13.0:14.*|13.0:15.*|13.0:26.*)
+  if [ $NO_SYSVOL = 0 ]; then
+    WEBGL_COPY=1
+    [ $NO_OC = 1 ] || SET_SECURITY=1
+    say "Safari WebGL: the system copy requires authenticated root off (0xA03) and breaks the system seal."
+  fi ;;
+*:26.*) ;;
+*:10.15.*)
   [ "$VER:$BUILD:$(uname -r)" = 10.15.7:19H15:19.6.0 ] && [ $GRAPHICS_ONLY = 1 ] &&
     [ $FORCE = 1 ] && [ $NO_OC = 1 ] && [ $NO_SYSVOL = 1 ] && [ $SET_SECURITY = 0 ] && [ $FINISH = 0 ] ||
     die "Catalina requires a verified 19H15 graphics build and --force --no-opencore --no-system-volume"
   CATALINA=1 ;;
-*) [ $FORCE = 1 ] || die "macOS 26 (Tahoe) only; this is $VER ($BUILD). --force to try anyway" ;;
+*) [ $FORCE = 1 ] || die "unsupported macOS $VER ($BUILD) for this installer. --force to try anyway" ;;
 esac
 [ "$BUILD" = 25G342 ] || warn "tested on macOS 26.7.3 (25G342); this is $VER ($BUILD). The Metal desktop checks the parts of
   CoreDisplay it depends on and falls back to the software desktop when they differ."
@@ -202,6 +215,12 @@ AUTHROOT_OFF=0
 [ $CATALINA = 0 ] && csrutil authenticated-root status 2>/dev/null | grep -qi disabled && AUTHROOT_OFF=1
 if [ $SET_SECURITY = 1 ] && [ $NO_SYSVOL = 0 ] && [ $AUTHROOT_OFF = 0 ]; then
   SIP_OK=0   # write the csr value with the authenticated-root bit
+fi
+if [ $WEBGL_COPY = 1 ] && [ $AUTHROOT_OFF = 0 ]; then
+  [ $NO_OC = 0 ] || die "Safari WebGL needs authenticated root off. Configure OpenCore first or use --no-system-volume."
+  [ $FINISH = 1 ] && [ $FIRST = 0 ] && die "authenticated root is still on after restart. Check OpenCore's csr-active-config (0xA03)."
+  # A guest already at 0x203 can install kexts, but cannot write the system copy until it restarts.
+  RUN_SIP_OK=0
 fi
 if [ $SIP_OK = 0 ] || [ $AMFI_OK = 0 ]; then
   [ $CATALINA = 0 ] || die "Catalina does not meet the existing SIP and AMFI requirements. No settings changed"
