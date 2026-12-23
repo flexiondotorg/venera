@@ -33,15 +33,18 @@ set_state() { { grep -v "^$1=" "$STATE" 2>/dev/null; echo "$1=$2"; } >"$STATE.ne
 dialog() {
   local text=$1; shift
   local uid user buttons="" b
-  uid=$(stat -f %u /dev/console)
   local waited=0
-  while [ "$uid" = 0 ] && [ $waited -lt 600 ]; do   # at boot, before the login: wait for someone (up to 10 minutes)
+  # During an update the console can belong to a setup account without a desktop.
+  while [ $waited -lt 600 ]; do
+    uid=$(stat -f %u /dev/console)
+    if [ "$uid" -ge 501 ] 2>/dev/null && launchctl print "gui/$uid" >/dev/null 2>&1; then
+      [ $waited -gt 0 ] && sleep 20   # allow the login items to start
+      [ "$(stat -f %u /dev/console)" = "$uid" ] && break
+    fi
     sleep 5
     waited=$((waited + 5))
-    uid=$(stat -f %u /dev/console)
   done
-  [ "$uid" = 0 ] && return 1   # still nobody: ask on the next run
-  [ $waited -gt 0 ] && sleep 20   # the login items (the Venera app) start after the console changes hands
+  [ $waited -lt 600 ] || return 1   # still nobody: ask on the next run
   user=$(stat -f %Su /dev/console)
   if pgrep -u "$uid" -x Venera >/dev/null 2>&1; then
     ask_app "$uid" "$text" "$@"
@@ -131,7 +134,9 @@ pool_caches() {
   [ "$n" -gt 0 ] && log "translation pool: $(ls "$POOL" | wc -l | tr -d ' ') entries, $n copied into process caches"
   return 0
 }
-pool_caches
+# After an update the link can dangle. Repair it before WindowServer needs
+# the driver, not after copying hundreds of cached shaders.
+trap pool_caches EXIT
 
 ASK=0
 [ "${1:-}" = --ask ] && ASK=1
